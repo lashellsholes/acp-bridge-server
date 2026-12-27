@@ -847,7 +847,7 @@ button {
 }
 
 .width-handle.left {
-  left: max(4px, calc(50% - var(--chat-content-width) / 2 - 26px));
+  left: max(42px, calc(50% - var(--chat-content-width) / 2 - 26px));
 }
 
 .width-handle.right {
@@ -1467,6 +1467,180 @@ details[open] > .disclosure-summary .disclosure-chevron {
 
 .to-bottom-btn:hover {
   background: var(--bg-surface-2);
+}
+
+/* ==================== dsh Left Turn Cursor Index (TurnNavigator) ==================== */
+
+.turn-rail-frame {
+  position: absolute;
+  left: 12px;
+  top: calc((100% - 140px) / 2);
+  transform: translateY(-50%);
+  width: 28px;
+  max-height: min(calc(100% - 210px), 420px);
+  z-index: 8;
+  pointer-events: auto;
+  user-select: none;
+}
+
+.turn-rail-scroller {
+  position: relative;
+  max-height: inherit;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+}
+
+.turn-rail-scroller::-webkit-scrollbar {
+  display: none;
+}
+
+.turn-rail-scroller.fade-top {
+  mask-image: linear-gradient(to bottom, transparent 0, #000 22px, #000 100%);
+}
+
+.turn-rail-scroller.fade-bottom {
+  mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 22px), transparent 100%);
+}
+
+.turn-rail-scroller.fade-top.fade-bottom {
+  mask-image: linear-gradient(to bottom, transparent 0, #000 22px, #000 calc(100% - 22px), transparent 100%);
+}
+
+.turn-rail-marks {
+  position: relative;
+  width: 28px;
+}
+
+.turn-mark {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 12px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+.turn-mark::before {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 0;
+  width: 20px;
+  height: 2.5px;
+  border-radius: 2px;
+  background: var(--border-l4);
+  transform: translateY(-50%) scaleX(0.55);
+  transform-origin: left center;
+  transition: transform 140ms ease, background-color 140ms ease;
+}
+
+.turn-mark.preview::before {
+  transform: translateY(-50%) scaleX(0.88);
+  background: var(--text-tertiary);
+}
+
+.turn-mark.active::before {
+  transform: translateY(-50%) scaleX(1);
+  background: var(--text-primary);
+}
+
+.turn-mark.busy::before {
+  background: var(--accent);
+  animation: turn-mark-pulse 1s ease-in-out infinite;
+}
+
+.turn-mark:focus-visible {
+  outline: none;
+}
+
+.turn-mark:focus-visible::before {
+  transform: translateY(-50%) scaleX(1);
+  background: var(--accent);
+}
+
+@keyframes turn-mark-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+.turn-preview {
+  position: absolute;
+  left: calc(100% + 10px);
+  top: clamp(-12px, calc(var(--turn-preview-center, 0px) - 46px), calc(100% - 76px));
+  width: 300px;
+  max-height: 108px;
+  overflow: hidden;
+  padding: 10px 12px;
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-panel);
+  pointer-events: none;
+  z-index: 20;
+  animation: turn-preview-in 120ms ease-out;
+  transition: top 140ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.turn-preview-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 18px;
+}
+
+.turn-preview-num {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  padding: 0 5px;
+  border-radius: 4px;
+}
+
+.turn-preview-prompt {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.turn-preview-resp {
+  margin-top: 5px;
+  color: var(--text-tertiary);
+  font-size: 12px;
+  line-height: 17px;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+@keyframes turn-preview-in {
+  from { opacity: 0; transform: translateX(-4px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+
+@keyframes turn-jump-flash {
+  0% { background: color-mix(in srgb, var(--accent) 18%, transparent); }
+  100% { background: transparent; }
+}
+
+.turn-flash {
+  border-radius: 12px;
+  animation: turn-jump-flash 900ms ease-out;
+}
+
+@media (max-width: 720px) {
+  .turn-rail-frame {
+    display: none;
+  }
 }
 
 /* ==================== Diagnostics Drawer ==================== */

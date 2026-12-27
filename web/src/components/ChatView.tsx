@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -24,6 +24,7 @@ import {
   PendingPermission,
   PermissionPolicy,
 } from '../types';
+import { TurnIndexItem, TurnNavigator } from './TurnNavigator';
 
 function isOptionGroup(entry: ConfigSelectOptionEntry): entry is ConfigSelectGroup {
   return 'options' in entry && Array.isArray((entry as ConfigSelectGroup).options);
@@ -339,11 +340,67 @@ export const ChatView: React.FC<Props> = ({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const turnNodeRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const [showToBottom, setShowToBottom] = useState(false);
   const [copiedId, setCopiedId] = useState<string>('');
   const [draggingSide, setDraggingSide] = useState<'left' | 'right' | null>(null);
+  const [activeTurn, setActiveTurn] = useState<number | null>(null);
+  const [flashMsgId, setFlashMsgId] = useState<string>('');
 
   const isHero = messages.length === 0;
+
+  // Build paragraph/turn index items pairing each user prompt with its following assistant response
+  const turnItems = useMemo<TurnIndexItem[]>(() => {
+    const list: TurnIndexItem[] = [];
+    for (let i = 0; i < messages.length; i++) {
+      const m = messages[i];
+      if (m.role === 'user') {
+        const respParts: string[] = [];
+        let j = i + 1;
+        while (j < messages.length && messages[j].role !== 'user') {
+          if (messages[j].role === 'assistant' && messages[j].text) {
+            respParts.push(messages[j].text);
+          }
+          j++;
+        }
+        const isLatestBusy = streaming && j === messages.length;
+        list.push({
+          turn: list.length + 1,
+          anchorMsgId: m.id,
+          prompt: m.text.replace(/\s+/g, ' ').trim(),
+          response: respParts.join(' ').replace(/\s+/g, ' ').trim(),
+          busy: isLatestBusy,
+        });
+      } else if (m.role === 'assistant' && list.length === 0) {
+        list.push({
+          turn: 1,
+          anchorMsgId: m.id,
+          prompt: '助手回复',
+          response: m.text.replace(/\s+/g, ' ').trim(),
+          busy: streaming && i === messages.length - 1,
+        });
+      }
+    }
+    return list;
+  }, [messages, streaming]);
+
+  // Keep active turn synced to latest turn when new messages arrive
+  useEffect(() => {
+    if (turnItems.length === 0) {
+      setActiveTurn(null);
+    } else if (!showToBottom) {
+      setActiveTurn(turnItems[turnItems.length - 1].turn);
+    }
+  }, [turnItems.length, showToBottom]);
+
+  const jumpToTurn = (item: TurnIndexItem) => {
+    const el = turnNodeRefs.current.get(item.anchorMsgId);
+    if (!el) return;
+    setActiveTurn(item.turn);
+    el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    setFlashMsgId(item.anchorMsgId);
+    setTimeout(() => setFlashMsgId((cur) => (cur === item.anchorMsgId ? '' : cur)), 950);
+  };
 
   const startWidthDrag = (side: 'left' | 'right') => (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -385,13 +442,13 @@ export const ChatView: React.FC<Props> = ({
   const widthStyle: React.CSSProperties | undefined =
     chatWidth === 'full'
       ? ({
-          '--chat-content-width': 'calc(100% - 48px)',
-          '--composer-max-width': 'calc(100% - 32px)',
+          '--chat-content-width': 'calc(100% - 88px)',
+          '--composer-max-width': 'calc(100% - 72px)',
         } as React.CSSProperties)
       : typeof chatWidth === 'number'
         ? ({
-            '--chat-content-width': `min(calc(100% - 48px), ${chatWidth}px)`,
-            '--composer-max-width': `min(calc(100% - 32px), ${chatWidth + 32}px)`,
+            '--chat-content-width': `min(calc(100% - 88px), ${chatWidth}px)`,
+            '--composer-max-width': `min(calc(100% - 72px), ${chatWidth + 32}px)`,
           } as React.CSSProperties)
         : undefined;
 
@@ -414,6 +471,24 @@ export const ChatView: React.FC<Props> = ({
     if (!el) return;
     const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
     setShowToBottom(dist > 140);
+
+    // Compute which turn is currently in the upper reading zone
+    if (turnItems.length > 0) {
+      const containerTop = el.getBoundingClientRect().top;
+      const anchorY = containerTop + Math.min(180, el.clientHeight * 0.28);
+      let best = turnItems[0].turn;
+      for (const item of turnItems) {
+        const node = turnNodeRefs.current.get(item.anchorMsgId);
+        if (!node) continue;
+        const rect = node.getBoundingClientRect();
+        if (rect.top <= anchorY) {
+          best = item.turn;
+        } else {
+          break;
+        }
+      }
+      setActiveTurn(best);
+    }
   };
 
   const scrollToBottom = () => {
@@ -656,9 +731,18 @@ export const ChatView: React.FC<Props> = ({
             <div className="chat-column">
               {messages.map((m, idx) => {
                 const isLast = idx === messages.length - 1;
+                const registerRef = (node: HTMLDivElement | null) => {
+                  if (node) turnNodeRefs.current.set(m.id, node);
+                  else turnNodeRefs.current.delete(m.id);
+                };
                 if (m.role === 'user') {
                   return (
-                    <div key={m.id} className="msg-user-row">
+                    <div
+                      key={m.id}
+                      ref={registerRef}
+                      className={`msg-user-row ${flashMsgId === m.id ? 'turn-flash' : ''}`}
+                      style={{ scrollMarginTop: 18 }}
+                    >
                       <div className="msg-user-bubble">{m.text}</div>
                     </div>
                   );
@@ -673,7 +757,12 @@ export const ChatView: React.FC<Props> = ({
 
                 const thoughtPreview = (m.thought || '').replace(/\s+/g, ' ').trim();
                 return (
-                  <div key={m.id} className="msg-assistant-row">
+                  <div
+                    key={m.id}
+                    ref={registerRef}
+                    className={`msg-assistant-row ${flashMsgId === m.id ? 'turn-flash' : ''}`}
+                    style={{ scrollMarginTop: 18 }}
+                  >
                     {m.thought && (
                       <details className="disclosure-box" open={streaming && isLast && !m.text}>
                         <summary className="disclosure-summary">
@@ -793,6 +882,10 @@ export const ChatView: React.FC<Props> = ({
           </>
         )}
       </div>
+
+      {!isHero && (
+        <TurnNavigator items={turnItems} activeTurn={activeTurn} onJump={jumpToTurn} />
+      )}
 
       {!isHero && showToBottom && (
         <button
