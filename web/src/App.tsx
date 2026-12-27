@@ -575,6 +575,33 @@ export function App() {
   }
 
   const enabledProviders = providers.filter((p) => p.enabled);
+  const readyProviders = enabledProviders.filter((p) => p.status.running || p.status.available);
+  const unavailableProviders = enabledProviders.filter((p) => !p.status.running && !p.status.available);
+
+  const renderProviderButton = (p: PublicProvider) => (
+    <button
+      key={p.id}
+      className={`nav-item ${p.id === activeProviderId ? 'active' : ''}`}
+      onClick={() => void connectProvider(p.id)}
+    >
+      <div className="nav-item-main">
+        <div className="nav-item-title">{p.name}</div>
+        <div className="nav-item-sub">
+          {p.kind === 'direct-api' ? `API · ${p.defaultModel}` : p.command}
+        </div>
+      </div>
+      <span
+        className={`dot ${p.status.running ? 'ok' : p.status.available ? 'warn' : 'err'}`}
+        title={
+          p.status.running
+            ? '运行中'
+            : p.status.available
+              ? '已就绪'
+              : '未检测到命令或未配置 Key'
+        }
+      />
+    </button>
+  );
 
   return (
     <div className="app-shell">
@@ -634,31 +661,26 @@ export function App() {
                 + 管理
               </button>
             </div>
-            <div className="provider-list" style={{ maxHeight: 240 }}>
-              {enabledProviders.map((p) => (
-                <button
-                  key={p.id}
-                  className={`nav-item ${p.id === activeProviderId ? 'active' : ''}`}
-                  onClick={() => void connectProvider(p.id)}
-                >
-                  <div className="nav-item-main">
-                    <div className="nav-item-title">{p.name}</div>
-                    <div className="nav-item-sub">
-                      {p.kind === 'direct-api' ? `API · ${p.defaultModel}` : p.command}
-                    </div>
+            <div className="provider-list" style={{ maxHeight: '42vh' }}>
+              {readyProviders.map(renderProviderButton)}
+              {unavailableProviders.length > 0 && (
+                <details open={readyProviders.length === 0} style={{ marginTop: readyProviders.length ? 6 : 0 }}>
+                  <summary
+                    style={{
+                      fontSize: 11,
+                      color: 'var(--muted)',
+                      cursor: 'pointer',
+                      padding: '4px 6px',
+                      userSelect: 'none',
+                    }}
+                  >
+                    未检测到 / 待配置 ({unavailableProviders.length})
+                  </summary>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 4, opacity: 0.72 }}>
+                    {unavailableProviders.map(renderProviderButton)}
                   </div>
-                  <span
-                    className={`dot ${p.status.running ? 'ok' : p.status.available ? 'warn' : 'err'}`}
-                    title={
-                      p.status.running
-                        ? '运行中'
-                        : p.status.available
-                          ? '已就绪'
-                          : '未检测到命令或未配置 Key'
-                    }
-                  />
-                </button>
-              ))}
+                </details>
+              )}
             </div>
           </div>
 
