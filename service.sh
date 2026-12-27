@@ -28,11 +28,18 @@ start() {
     pnpm --dir "$ROOT_DIR" build
   fi
   echo "🚀 正在启动 acp-bridge-server (${HOST}:${PORT})..."
-  nohup env HOST="$HOST" PORT="$PORT" node "$ROOT_DIR/server/dist/cli.js" >"$LOG_FILE" 2>&1 &
-  local pid=$!
+  if command -v setsid >/dev/null 2>&1; then
+    setsid -f env HOST="$HOST" PORT="$PORT" node "$ROOT_DIR/server/dist/cli.js" </dev/null >"$LOG_FILE" 2>&1
+    sleep 1
+    local pid
+    pid="$(pgrep -n -f "$ROOT_DIR/server/dist/cli.js" || true)"
+  else
+    nohup env HOST="$HOST" PORT="$PORT" node "$ROOT_DIR/server/dist/cli.js" </dev/null >"$LOG_FILE" 2>&1 &
+    local pid=$!
+    sleep 1
+  fi
   echo "$pid" >"$PID_FILE"
-  sleep 1
-  if kill -0 "$pid" 2>/dev/null; then
+  if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
     echo "✅ 启动成功 (PID=$pid)"
     echo "   Web UI : http://${HOST}:${PORT}"
     echo "   日志   : $LOG_FILE"

@@ -2,7 +2,6 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
 import {
   AppConfig,
   AppConfigSchema,
@@ -20,6 +19,21 @@ export const TOKEN_PATH =
   process.env.ACP_TOKEN_PATH || path.join(CONFIG_DIR, 'token');
 
 export const BUILTIN_PRESETS: PresetTemplate[] = [
+  {
+    id: 'agy',
+    kind: 'stdio',
+    name: 'Antigravity CLI (agy)',
+    description: 'Google Antigravity CLI 官方 ACP 服务（复用 ~/.gemini/antigravity-cli 登录态）',
+    config: {
+      id: 'agy',
+      kind: 'stdio',
+      name: 'Antigravity CLI (agy)',
+      command: 'agy',
+      args: ['acp'],
+      env: {},
+      enabled: true,
+    },
+  },
   {
     id: 'gemini',
     kind: 'stdio',
@@ -194,8 +208,9 @@ function ensureDir(dir: string): void {
 export function getAugmentedPath(basePath = process.env.PATH || ''): string {
   const home = os.homedir();
   const candidates = [
-    path.join(home, '.npm-global', 'bin'),
+    path.join(home, '.gemini', 'antigravity-cli', 'bin'),
     path.join(home, '.local', 'bin'),
+    path.join(home, '.npm-global', 'bin'),
     path.join(home, '.bun', 'bin'),
     path.join(home, '.cargo', 'bin'),
     path.join(home, '.volta', 'bin'),
@@ -203,14 +218,23 @@ export function getAugmentedPath(basePath = process.env.PATH || ''): string {
     path.join(home, '.local', 'share', 'pnpm'),
     '/usr/local/bin',
   ];
-  const parts = basePath.split(path.delimiter).filter(Boolean);
-  const seen = new Set(parts);
+  const parts: string[] = [];
+  const seen = new Set<string>();
+  const addDir = (rawDir: string) => {
+    const dir = rawDir.startsWith('~') ? path.join(home, rawDir.slice(1)) : rawDir;
+    if (dir && !seen.has(dir)) {
+      parts.push(dir);
+      seen.add(dir);
+    }
+  };
+  for (const raw of basePath.split(path.delimiter).filter(Boolean)) {
+    addDir(raw);
+  }
   for (const dir of candidates) {
     if (!seen.has(dir)) {
       try {
         if (fs.statSync(dir).isDirectory()) {
-          parts.push(dir);
-          seen.add(dir);
+          addDir(dir);
         }
       } catch {
         // ignore missing dir
@@ -226,23 +250,27 @@ export function resolveBinary(command: string): string | null {
   if (trimmed.includes('/') || trimmed.startsWith('~')) {
     const expanded = trimmed.startsWith('~') ? path.join(os.homedir(), trimmed.slice(1)) : trimmed;
     try {
+      const st = fs.statSync(expanded);
+      if (!st.isFile()) return null;
       fs.accessSync(expanded, fs.constants.X_OK);
       return expanded;
     } catch {
       return null;
     }
   }
-  try {
-    const out = execFileSync('which', [trimmed], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: 1500,
-      env: { ...process.env, PATH: getAugmentedPath() },
-    }).trim();
-    return out || null;
-  } catch {
-    return null;
+  for (const dir of getAugmentedPath().split(path.delimiter)) {
+    if (!dir) continue;
+    const candidate = path.join(dir, trimmed);
+    try {
+      const st = fs.statSync(candidate);
+      if (!st.isFile()) continue;
+      fs.accessSync(candidate, fs.constants.X_OK);
+      return candidate;
+    } catch {
+      // continue searching PATH
+    }
   }
+  return null;
 }
 
 export function maskSecret(secret: string): string {
@@ -283,6 +311,17 @@ function defaultHomeProjects(): string {
 export function buildDefaultConfig(): AppConfig {
   const baseCwd = defaultHomeProjects();
   const initialProviders: ProviderConfig[] = [
+    {
+      id: 'agy',
+      kind: 'stdio',
+      name: 'Antigravity CLI (agy)',
+      command: 'agy',
+      args: ['acp'],
+      env: {},
+      defaultCwd: baseCwd,
+      enabled: true,
+      notes: 'Google Antigravity CLI 官方 ACP 服务（复用 ~/.gemini/antigravity-cli 登录态）',
+    },
     {
       id: 'gemini',
       kind: 'stdio',

@@ -188,10 +188,25 @@ export function App() {
     if (kind === 'user_message_chunk') {
       const txt = upd.content?.type === 'text' ? upd.content.text : '';
       if (!txt) return;
-      setMessages((prev) => [
-        ...prev,
-        { id: `u_${Date.now()}_${Math.random()}`, role: 'user', text: txt, ts: Date.now() },
-      ]);
+      setMessages((prev) => {
+        const next = [...prev];
+        const last = next[next.length - 1];
+        if (last && last.role === 'user') {
+          next[next.length - 1] = { ...last, text: last.text + txt };
+        } else {
+          next.push({ id: `u_${Date.now()}_${Math.random()}`, role: 'user', text: txt, ts: Date.now() });
+        }
+        return next;
+      });
+      return;
+    }
+
+    if (
+      kind !== 'agent_message_chunk' &&
+      kind !== 'agent_thought_chunk' &&
+      kind !== 'tool_call' &&
+      kind !== 'tool_call_update'
+    ) {
       return;
     }
 
