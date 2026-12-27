@@ -77,7 +77,7 @@ function emptyEditor(kind: 'stdio' | 'direct-api', defaultCwd: string): EditorSt
     apiKeyEnv: '',
     modelsText: 'deepseek-chat\ndeepseek-reasoner',
     defaultModel: 'deepseek-reasoner',
-    systemPrompt: 'You are a concise, accurate software engineering assistant.',
+    systemPrompt: '你是一个严谨、高效的软件工程助手，请使用中文回复。',
     toolsMode: 'coding-agent',
   };
 }
@@ -246,7 +246,7 @@ export const SettingsModal: React.FC<Props> = ({
   const handleSaveEditor = async () => {
     if (!editor) return;
     setErrorMsg('');
-    setBusyMsg('正在保存 Provider...');
+    setBusyMsg('正在保存服务配置...');
     try {
       const base = {
         id: editor.id.trim(),
@@ -296,7 +296,7 @@ export const SettingsModal: React.FC<Props> = ({
   const handleFetchModels = async () => {
     if (!editor || editor.kind !== 'direct-api') return;
     setErrorMsg('');
-    setBusyMsg('正在拉取远程 /models 列表...');
+    setBusyMsg('正在拉取远程模型列表...');
     try {
       const res = await api.fetchModels({
         providerId: editor.isNew ? '' : editor.id,
@@ -323,7 +323,7 @@ export const SettingsModal: React.FC<Props> = ({
 
   const handleProbe = async (id: string) => {
     setErrorMsg('');
-    setBusyMsg(`正在测试 ${id} 的 ACP initialize 握手...`);
+    setBusyMsg(`正在测试 ${id} 的连接握手...`);
     try {
       const res = await api.probeProvider(id);
       setProbeMap((prev) => ({ ...prev, [id]: res }));
@@ -335,7 +335,7 @@ export const SettingsModal: React.FC<Props> = ({
   };
 
   const handleDelete = async (id: string) => {
-    if (!window.confirm(`确定删除 Provider "${id}" 吗？`)) return;
+    if (!window.confirm(`确定删除服务“${id}”吗？`)) return;
     setErrorMsg('');
     try {
       await api.deleteProvider(id);
@@ -428,7 +428,7 @@ export const SettingsModal: React.FC<Props> = ({
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
-          <div style={{ fontWeight: 800, fontSize: 15 }}>⚙️ 设置与 ACP Provider 管理</div>
+          <div style={{ fontWeight: 800, fontSize: 15 }}>⚙️ 设置与服务管理</div>
           <button className="btn btn-sm" onClick={onClose}>
             <X size={14} /> 关闭
           </button>
@@ -439,13 +439,13 @@ export const SettingsModal: React.FC<Props> = ({
             className={`tab-btn ${tab === 'providers' ? 'active' : ''}`}
             onClick={() => setTab('providers')}
           >
-            Providers（外部 CLI & 直连 API）
+            服务列表（本地程序与直连接口）
           </button>
           <button
             className={`tab-btn ${tab === 'general' ? 'active' : ''}`}
             onClick={() => setTab('general')}
           >
-            工作区 / 权限 / 连接
+            工作区、权限与连接
           </button>
         </div>
 
@@ -484,7 +484,7 @@ export const SettingsModal: React.FC<Props> = ({
           {tab === 'providers' && !editor && (
             <>
               <div style={{ marginBottom: 8, fontSize: 12, color: 'var(--muted)', fontWeight: 600 }}>
-                一键套用模板新建（支持外部已登录 CLI 与内置直连 API ACP Server）：
+                一键套用模板新建（支持本机已登录命令行程序与内置直连接口）：
               </div>
               <div className="preset-strip">
                 {presets.map((pr) => (
@@ -505,7 +505,7 @@ export const SettingsModal: React.FC<Props> = ({
                     )
                   }
                 >
-                  <Plus size={12} /> 手动新增自定义 Provider
+                  <Plus size={12} /> 手动新增自定义服务
                 </button>
               </div>
 
@@ -518,21 +518,23 @@ export const SettingsModal: React.FC<Props> = ({
                         <strong>{p.name}</strong>
                         <span className="badge mono">{p.id}</span>
                         <span className={`badge ${p.kind === 'direct-api' ? 'accent' : ''}`}>
-                          {p.kind === 'direct-api' ? `Direct-API (${p.apiFormat})` : 'stdio CLI Bridge'}
+                          {p.kind === 'direct-api'
+                            ? `直连接口（${p.apiFormat === 'openai-compatible' ? 'OpenAI 兼容' : p.apiFormat === 'anthropic' ? 'Anthropic' : 'Gemini'}）`
+                            : '本地程序桥接'}
                         </span>
                         {p.kind === 'stdio' ? (
                           <span className={`badge ${p.status.detectedBinary ? 'ok' : 'warn'}`}>
                             {p.status.detectedBinary
                               ? `✓ ${p.status.detectedBinary}`
-                              : `未找到 ${p.command}`}
+                              : `未找到命令：${p.command}`}
                           </span>
                         ) : (
                           <span className={`badge ${p.status.available ? 'ok' : 'warn'}`}>
                             {p.hasApiKey
-                              ? `Key: ${p.apiKeyMasked}`
+                              ? `密钥：${p.apiKeyMasked}`
                               : p.hasApiKeyEnv
-                                ? `Env: $${p.apiKeyEnv}`
-                                : '未配置 Key'}
+                                ? `环境变量：$${p.apiKeyEnv}`
+                                : '未配置密钥'}
                           </span>
                         )}
                         {p.status.running && (
@@ -546,7 +548,7 @@ export const SettingsModal: React.FC<Props> = ({
                       <div className="mono" style={{ fontSize: 11.5, color: 'var(--muted)', marginTop: 5 }}>
                         {p.kind === 'stdio'
                           ? `${p.command} ${(p.args || []).join(' ')}`
-                          : `${p.baseUrl} · 默认模型: ${p.defaultModel} · 工具: ${p.toolsMode}`}
+                          : `${p.baseUrl} · 默认模型：${p.defaultModel} · 工具模式：${p.toolsMode === 'coding-agent' ? '编程代理' : '纯对话'}`}
                       </div>
                       {p.notes && (
                         <div style={{ fontSize: 11.5, color: 'var(--muted)', marginTop: 3 }}>{p.notes}</div>
@@ -565,8 +567,8 @@ export const SettingsModal: React.FC<Props> = ({
                         >
                           <div style={{ fontWeight: 700, color: probe.ok ? '#4ade80' : '#fca5a5' }}>
                             {probe.ok
-                              ? `✓ ACP 握手成功 (${probe.elapsedMs}ms) · ${probe.initializeResult?.agentInfo?.name || ''} ${probe.initializeResult?.agentInfo?.version || ''}`
-                              : `✗ 握手失败 (${probe.elapsedMs}ms): ${probe.error}`}
+                              ? `✓ 握手成功（${probe.elapsedMs} 毫秒）· ${probe.initializeResult?.agentInfo?.name || ''} ${probe.initializeResult?.agentInfo?.version || ''}`
+                              : `✗ 握手失败（${probe.elapsedMs} 毫秒）：${probe.error}`}
                           </div>
                           {probe.stderr.length > 0 && (
                             <pre
@@ -588,10 +590,10 @@ export const SettingsModal: React.FC<Props> = ({
                     </div>
 
                     <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', flexShrink: 0 }}>
-                      <button className="btn btn-sm" onClick={() => handleProbe(p.id)} title="测试 ACP initialize 握手">
+                      <button className="btn btn-sm" onClick={() => handleProbe(p.id)} title="测试连接握手">
                         <PlugZap size={12} /> 测试握手
                       </button>
-                      <button className="btn btn-sm" onClick={() => setZedProvider(p)} title="查看 Zed settings.json 配置">
+                      <button className="btn btn-sm" onClick={() => setZedProvider(p)} title="查看 Zed 编辑器配置文件片段">
                         <Copy size={12} /> Zed 配置
                       </button>
                       {p.status.running ? (
@@ -641,7 +643,7 @@ export const SettingsModal: React.FC<Props> = ({
                   }}
                 >
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-                    <strong>Zed 接入配置（~/.config/zed/settings.json）— {zedProvider.name}</strong>
+                    <strong>Zed 编辑器接入配置（~/.config/zed/settings.json）— {zedProvider.name}</strong>
                     <button className="btn btn-sm" onClick={() => setZedProvider(null)}>
                       <X size={12} />
                     </button>
@@ -652,7 +654,7 @@ export const SettingsModal: React.FC<Props> = ({
                       <div className="grid-2">
                         <div>
                           <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 5, fontSize: 12 }}>
-                            <span>方式 A：Zed Remote SSH 在 VPS 上直接运行</span>
+                            <span>方式一：Zed 远程连接后在服务器直接运行</span>
                             <button className="btn btn-sm" onClick={() => copyText('zed-remote', sn.remoteSsh)}>
                               {copiedKey === 'zed-remote' ? <Check size={12} /> : <Copy size={12} />} 复制
                             </button>
@@ -661,7 +663,7 @@ export const SettingsModal: React.FC<Props> = ({
                         </div>
                         <div>
                           <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 5, fontSize: 12 }}>
-                            <span>方式 B：本机 Zed 经 127.0.0.1:{port} 代理转发</span>
+                            <span>方式二：本机 Zed 经 127.0.0.1:{port} 端口代理转发</span>
                             <button className="btn btn-sm" onClick={() => copyText('zed-proxy', sn.proxy)}>
                               {copiedKey === 'zed-proxy' ? <Check size={12} /> : <Copy size={12} />} 复制
                             </button>
@@ -679,7 +681,7 @@ export const SettingsModal: React.FC<Props> = ({
           {tab === 'providers' && editor && (
             <div>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
-                <strong>{editor.isNew ? '新增 Provider' : `编辑 Provider: ${editor.id}`}</strong>
+                <strong>{editor.isNew ? '新增服务' : `编辑服务：${editor.id}`}</strong>
                 <button className="btn btn-sm" onClick={() => setEditor(null)}>
                   返回列表
                 </button>
@@ -687,7 +689,7 @@ export const SettingsModal: React.FC<Props> = ({
 
               <div className="grid-2" style={{ marginBottom: 12 }}>
                 <div className="field">
-                  <label>模式 (kind)</label>
+                  <label>接入模式</label>
                   <select
                     className="select"
                     value={editor.kind}
@@ -696,17 +698,17 @@ export const SettingsModal: React.FC<Props> = ({
                       setEditor({ ...editor, kind: e.target.value as 'stdio' | 'direct-api' })
                     }
                   >
-                    <option value="stdio">stdio CLI Bridge（调用 VPS 已登录的 Devin/Codex/Cursor/Gemini/DSH 等）</option>
-                    <option value="direct-api">Direct-API ACP Server（内置 ACP 服务端，直连大模型 API 地址）</option>
+                    <option value="stdio">本地程序桥接（调用服务器上已登录的命令行工具）</option>
+                    <option value="direct-api">内置直连服务端（直接调用配置好的模型接口地址）</option>
                   </select>
                 </div>
                 <div className="field">
-                  <label>Provider ID（英文/数字/连字符）</label>
+                  <label>服务标识（仅支持英文、数字和连字符）</label>
                   <input
                     className="input mono"
                     value={editor.id}
                     disabled={!editor.isNew}
-                    placeholder="如 deepseek-api 或 my-devin"
+                    placeholder="如 deepseek-api 或 my-agy"
                     onChange={(e) => setEditor({ ...editor, id: e.target.value })}
                   />
                 </div>
@@ -715,12 +717,12 @@ export const SettingsModal: React.FC<Props> = ({
                   <input
                     className="input"
                     value={editor.name}
-                    placeholder="如 DeepSeek Direct API"
+                    placeholder="如 DeepSeek 直连接口"
                     onChange={(e) => setEditor({ ...editor, name: e.target.value })}
                   />
                 </div>
                 <div className="field">
-                  <label>默认工作区目录 (defaultCwd)</label>
+                  <label>默认工作目录</label>
                   <input
                     className="input mono"
                     value={editor.defaultCwd}
@@ -734,16 +736,16 @@ export const SettingsModal: React.FC<Props> = ({
                 <>
                   <div className="grid-2" style={{ marginBottom: 12 }}>
                     <div className="field">
-                      <label>可执行命令 (command)</label>
+                      <label>可执行命令</label>
                       <input
                         className="input mono"
                         value={editor.command}
-                        placeholder="如 devin / codex-acp / agent / gemini / dsh"
+                        placeholder="如 agy / codex-acp / dsh / devin / agent / gemini"
                         onChange={(e) => setEditor({ ...editor, command: e.target.value })}
                       />
                     </div>
                     <div className="field">
-                      <label>启动参数 (args，空格分隔或 JSON 数组)</label>
+                      <label>启动参数（空格分隔或数组格式）</label>
                       <input
                         className="input mono"
                         value={editor.argsText}
@@ -753,7 +755,7 @@ export const SettingsModal: React.FC<Props> = ({
                     </div>
                   </div>
                   <div className="field" style={{ marginBottom: 12 }}>
-                    <label>附加环境变量（每行一条 KEY=VALUE，默认已自动继承 VPS 当前用户登录态）</label>
+                    <label>附加环境变量（每行一条 键=值，默认已自动继承当前用户登录态）</label>
                     <textarea
                       className="textarea mono"
                       rows={3}
@@ -767,7 +769,7 @@ export const SettingsModal: React.FC<Props> = ({
                 <>
                   <div className="grid-2" style={{ marginBottom: 12 }}>
                     <div className="field">
-                      <label>API 协议格式</label>
+                      <label>接口协议格式</label>
                       <select
                         className="select"
                         value={editor.apiFormat}
@@ -778,13 +780,13 @@ export const SettingsModal: React.FC<Props> = ({
                           })
                         }
                       >
-                        <option value="openai-compatible">OpenAI 兼容 (/chat/completions — DeepSeek/OpenAI/OpenRouter/vLLM/NewAPI)</option>
-                        <option value="anthropic">Anthropic Messages (/v1/messages)</option>
-                        <option value="gemini">Google Gemini (/v1beta/models/...)</option>
+                        <option value="openai-compatible">OpenAI 兼容格式（DeepSeek / OpenAI / OpenRouter / vLLM / NewAPI）</option>
+                        <option value="anthropic">Anthropic 消息接口格式</option>
+                        <option value="gemini">Google Gemini 原生接口格式</option>
                       </select>
                     </div>
                     <div className="field">
-                      <label>API Base URL</label>
+                      <label>接口基础地址</label>
                       <input
                         className="input mono"
                         value={editor.baseUrl}
@@ -794,7 +796,7 @@ export const SettingsModal: React.FC<Props> = ({
                     </div>
                     <div className="field">
                       <label>
-                        API Key（直填，{editor.apiKeyMasked ? `当前已保存 ${editor.apiKeyMasked}，留空保留原值` : '或用右侧环境变量名'}）
+                        接口密钥（直接填写，{editor.apiKeyMasked ? `当前已保存 ${editor.apiKeyMasked}，留空则保留原值` : '也可改用右侧环境变量名'}）
                       </label>
                       <input
                         className="input mono"
@@ -805,7 +807,7 @@ export const SettingsModal: React.FC<Props> = ({
                       />
                     </div>
                     <div className="field">
-                      <label>或读取 VPS 环境变量名 (apiKeyEnv，推荐)</label>
+                      <label>或读取服务器环境变量名（推荐）</label>
                       <input
                         className="input mono"
                         value={editor.apiKeyEnv}
@@ -814,7 +816,7 @@ export const SettingsModal: React.FC<Props> = ({
                       />
                     </div>
                     <div className="field">
-                      <label>默认模型 (defaultModel)</label>
+                      <label>默认模型</label>
                       <input
                         className="input mono"
                         value={editor.defaultModel}
@@ -823,7 +825,7 @@ export const SettingsModal: React.FC<Props> = ({
                       />
                     </div>
                     <div className="field">
-                      <label>内置工具模式 (toolsMode)</label>
+                      <label>内置工具模式</label>
                       <select
                         className="select"
                         value={editor.toolsMode}
@@ -834,17 +836,17 @@ export const SettingsModal: React.FC<Props> = ({
                           })
                         }
                       >
-                        <option value="coding-agent">Coding Agent（读写/搜索/Shell，写操作弹 ACP 审批）</option>
-                        <option value="chat-only">Chat Only（纯对话 + 思考流，不执行任何本地工具）</option>
+                        <option value="coding-agent">编程代理（读写/搜索/终端命令，写操作弹出审批）</option>
+                        <option value="chat-only">纯对话（仅对话与思考流，不执行本地工具）</option>
                       </select>
                     </div>
                   </div>
 
                   <div className="field" style={{ marginBottom: 12 }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <label>可选模型列表（每行一个，将在对话页顶部以 ACP configOptions 下拉切换）</label>
+                      <label>可选模型列表（每行一个，将在对话页下拉菜单中直接切换）</label>
                       <button type="button" className="btn btn-sm" onClick={handleFetchModels}>
-                        <RefreshCw size={12} /> 从 API 拉取模型列表
+                        <RefreshCw size={12} /> 从接口拉取模型列表
                       </button>
                     </div>
                     <textarea
@@ -857,7 +859,7 @@ export const SettingsModal: React.FC<Props> = ({
                   </div>
 
                   <div className="field" style={{ marginBottom: 12 }}>
-                    <label>System Prompt</label>
+                    <label>系统提示词</label>
                     <textarea
                       className="textarea"
                       rows={2}
@@ -883,13 +885,13 @@ export const SettingsModal: React.FC<Props> = ({
                     checked={editor.enabled}
                     onChange={(e) => setEditor({ ...editor, enabled: e.target.checked })}
                   />
-                  启用该 Provider（显示在左侧切换栏）
+                  启用该服务（显示在左侧切换栏）
                 </label>
               </div>
 
               <div style={{ display: 'flex', gap: 8 }}>
                 <button className="btn btn-primary" onClick={handleSaveEditor}>
-                  保存 Provider
+                  保存服务
                 </button>
                 <button className="btn" onClick={() => setEditor(null)}>
                   取消
@@ -912,7 +914,7 @@ export const SettingsModal: React.FC<Props> = ({
 
               <div className="grid-2">
                 <div className="field">
-                  <label>Bearer Token（存储在浏览器 localStorage）</label>
+                  <label>访问令牌（保存在当前浏览器本地存储中）</label>
                   <input
                     className="input mono"
                     type="password"
@@ -921,21 +923,21 @@ export const SettingsModal: React.FC<Props> = ({
                   />
                 </div>
                 <div className="field">
-                  <label>默认权限审批策略（处理 session/request_permission）</label>
+                  <label>默认弹窗审批策略</label>
                   <select
                     className="select"
                     value={permPolicy}
                     onChange={(e) => setPermPolicy(e.target.value as PermissionPolicy)}
                   >
                     <option value="ask">每次弹窗询问（最安全，推荐）</option>
-                    <option value="allow-readonly">自动放行只读/搜索类，写入/执行弹窗询问</option>
-                    <option value="allow-all">全部自动放行（仅受信环境）</option>
+                    <option value="allow-readonly">自动放行只读与搜索，写入或执行前弹窗询问</option>
+                    <option value="allow-all">全部自动放行（仅限受信环境）</option>
                   </select>
                 </div>
               </div>
 
               <div className="field">
-                <label>默认 Provider</label>
+                <label>默认连接服务</label>
                 <select
                   className="select"
                   value={defaultProvId}
@@ -943,7 +945,7 @@ export const SettingsModal: React.FC<Props> = ({
                 >
                   {providers.map((p) => (
                     <option key={p.id} value={p.id}>
-                      {p.name} ({p.id})
+                      {p.name}（{p.id}）
                     </option>
                   ))}
                 </select>
@@ -951,7 +953,7 @@ export const SettingsModal: React.FC<Props> = ({
 
               <div className="grid-2">
                 <div className="field">
-                  <label>允许的工作区目录白名单 (allowedCwds，每行一个绝对路径)</label>
+                  <label>允许访问的工作目录白名单（每行一个绝对路径）</label>
                   <textarea
                     className="textarea mono"
                     rows={4}
@@ -960,7 +962,7 @@ export const SettingsModal: React.FC<Props> = ({
                   />
                 </div>
                 <div className="field">
-                  <label>常用快捷工作区 (favoriteCwds，每行一个)</label>
+                  <label>常用快捷工作目录（每行一个）</label>
                   <textarea
                     className="textarea mono"
                     rows={4}

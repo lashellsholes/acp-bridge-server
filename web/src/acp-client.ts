@@ -46,7 +46,7 @@ export class HttpAcpClient {
     });
     if (!startRes.ok) {
       const txt = await startRes.text().catch(() => '');
-      throw new Error(`启动 Provider 失败 (HTTP ${startRes.status}): ${txt}`);
+      throw new Error(`启动服务失败 (HTTP ${startRes.status}): ${txt}`);
     }
 
     const sseReady = new Promise<void>((resolveReady, rejectReady) => {

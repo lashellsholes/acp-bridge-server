@@ -14,7 +14,7 @@ export const DiagnosticsDrawer: React.FC<Props> = ({ open, events, onClear, onCl
   return (
     <div className="diag-drawer">
       <div className="diag-head">
-        <span>诊断日志（stderr / 进程生命周期，与 ACP 协议流严格隔离）</span>
+        <span>诊断日志（错误输出与进程状态，与对话协议流严格隔离）</span>
         <div style={{ display: 'flex', gap: 6 }}>
           <button className="btn btn-sm" onClick={onClear}>
             <Trash2 size={11} /> 清空
@@ -26,11 +26,11 @@ export const DiagnosticsDrawer: React.FC<Props> = ({ open, events, onClear, onCl
       </div>
       <div className="diag-body">
         {events.length === 0 ? (
-          <div style={{ color: '#475569' }}>暂无 stderr 或生命周期日志。</div>
+          <div style={{ color: '#475569' }}>暂无诊断日志。</div>
         ) : (
           events.map((ev, idx) => (
             <div key={idx} style={{ color: ev.stream === 'lifecycle' ? '#93c5fd' : '#fca5a5' }}>
-              [{new Date(ev.ts).toLocaleTimeString()}] [{ev.stream}] {ev.text}
+              [{new Date(ev.ts).toLocaleTimeString()}] [{ev.stream === 'lifecycle' ? '生命周期' : '错误输出'}] {ev.text}
             </div>
           ))
         )}

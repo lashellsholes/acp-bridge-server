@@ -198,7 +198,7 @@ export function App() {
         if (preferred.defaultCwd) setCwdInput(preferred.defaultCwd);
       }
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Token 校验失败');
+      setAuthError(err instanceof Error ? err.message : '访问令牌校验失败');
     }
   };
 
@@ -435,7 +435,7 @@ export function App() {
             const smsg = sessErr instanceof Error ? sessErr.message : String(sessErr);
             setDiagEvents((prev) => [
               ...prev,
-              { stream: 'lifecycle', text: `Auto newSession failed: ${smsg}`, ts: Date.now() },
+              { stream: 'lifecycle', text: `自动创建会话失败：${smsg}`, ts: Date.now() },
             ]);
           }
         }
@@ -443,7 +443,7 @@ export function App() {
         const msg = err instanceof Error ? err.message : String(err);
         setConnState('disconnected');
         setConnDetail(msg);
-        setDiagEvents((prev) => [...prev, { stream: 'lifecycle', text: `Connect failed: ${msg}`, ts: Date.now() }]);
+        setDiagEvents((prev) => [...prev, { stream: 'lifecycle', text: `连接失败：${msg}`, ts: Date.now() }]);
       }
     },
     [providers, handleSessionUpdate, loadMetadata],
@@ -664,17 +664,17 @@ export function App() {
         <form className="token-box" onSubmit={handleUnlock}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10 }}>
             <Server size={20} color="#60a5fa" />
-            <h2 style={{ margin: 0, fontSize: 18 }}>acp-bridge-server</h2>
+            <h2 style={{ margin: 0, fontSize: 18 }}>ACP 桥接控制台</h2>
           </div>
           <p style={{ color: 'var(--muted)', fontSize: 13, lineHeight: 1.6, marginTop: 0 }}>
-            请输入 VPS 端生成的 Bearer Token 解锁连接（位于 VPS 的{' '}
-            <code className="inline-code">~/.config/acp-bridge-server/token</code> 或服务端启动日志中）。
+            请输入服务端生成的访问令牌以解锁连接（位于服务器的{' '}
+            <code className="inline-code">~/.config/acp-bridge-server/token</code> 或启动日志中）。
           </p>
           {authError && (
             <div style={{ color: '#fca5a5', fontSize: 12.5, marginBottom: 10 }}>{authError}</div>
           )}
           <div className="field" style={{ marginBottom: 14 }}>
-            <label>Bearer Token</label>
+            <label>访问令牌</label>
             <input
               className="input mono"
               type="password"
@@ -685,7 +685,7 @@ export function App() {
             />
           </div>
           <button className="btn btn-primary" style={{ width: '100%', padding: '9px 12px' }} type="submit">
-            连接 127.0.0.1:{serverPort}
+            连接本地服务（127.0.0.1:{serverPort}）
           </button>
         </form>
       </div>
@@ -695,6 +695,7 @@ export function App() {
   const enabledProviders = providers.filter((p) => p.enabled);
   const readyProviders = enabledProviders.filter((p) => p.status.running || p.status.available);
   const unavailableProviders = enabledProviders.filter((p) => !p.status.running && !p.status.available);
+  const activeProvider = providers.find((p) => p.id === activeProviderId);
 
   const renderProviderButton = (p: PublicProvider) => (
     <button
@@ -705,7 +706,7 @@ export function App() {
       <div className="nav-item-main">
         <div className="nav-item-title">{p.name}</div>
         <div className="nav-item-sub">
-          {p.kind === 'direct-api' ? `API · ${p.defaultModel}` : p.command}
+          {p.kind === 'direct-api' ? `直连接口 · ${p.defaultModel}` : p.command}
         </div>
       </div>
       <span
@@ -715,7 +716,7 @@ export function App() {
             ? '运行中'
             : p.status.available
               ? '已就绪'
-              : '未检测到命令或未配置 Key'
+              : '未检测到程序或未配置密钥'
         }
       />
     </button>
@@ -727,13 +728,13 @@ export function App() {
         <div className="topbar-left">
           <div className="brand">
             <Server size={16} color="#60a5fa" />
-            <span>acp-bridge-server</span>
+            <span>ACP 桥接控制台</span>
           </div>
           <span
             className={`badge ${
               connState === 'connected' ? 'ok' : connState === 'disconnected' ? 'err' : 'warn'
             }`}
-            title={connDetail}
+            title={connDetail || agentTitle}
           >
             <span
               className={`dot ${
@@ -741,7 +742,7 @@ export function App() {
               }`}
             />
             {connState === 'connected'
-              ? `已连接 · ${agentTitle || activeProviderId}`
+              ? `已连接 · ${activeProvider?.name || agentTitle || activeProviderId}`
               : connState === 'connecting'
                 ? '连接中...'
                 : connState === 'reconnecting'
@@ -755,13 +756,13 @@ export function App() {
             <button
               className="btn btn-sm"
               onClick={() => void connectProvider(activeProviderId)}
-              title="重新连接当前 Provider"
+              title="重新连接当前服务"
             >
               <RefreshCw size={12} /> 重连
             </button>
           )}
           <button className="btn btn-sm btn-primary" onClick={() => setSettingsOpen(true)}>
-            <Settings size={13} /> 设置 / Providers
+            <Settings size={13} /> 设置与服务管理
           </button>
         </div>
       </header>
@@ -770,7 +771,7 @@ export function App() {
         <aside className="sidebar">
           <div className="sidebar-section">
             <div className="sidebar-label">
-              <span>ACP Providers</span>
+              <span>服务列表</span>
               <button
                 className="btn btn-sm"
                 style={{ padding: '2px 6px', fontSize: 11 }}
@@ -804,7 +805,7 @@ export function App() {
 
           <div className="sidebar-section">
             <div className="sidebar-label">
-              <span>工作区 (cwd)</span>
+              <span>工作目录</span>
             </div>
             <input
               className="input mono"
