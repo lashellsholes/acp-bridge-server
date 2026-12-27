@@ -1,15 +1,15 @@
-# `browser-acp-client` 架构方案（纯 HTTP + SSH 映射 + Chrome 扩展独立 Tab）
+# `browser-acp-client` 架构方案（直开 `http://127.0.0.1:8787` + 纯 HTTP + SSH 端口映射）
 
-本文档定义 `browser-acp-client` 的极简工程架构：通过 **本机 SSH 端口映射 + 纯 HTTP（POST + SSE）**，让一个 **Chrome 扩展独立 Tab** 远程驱动 VPS 上的标准 ACP（Agent Client Protocol）Agent 服务（如 `dsh --profile acp`、`opencode acp` 等）。
+本文档定义 `browser-acp-client` 的最终极简架构：**不需要装任何 Chrome 插件、不需要 WebSocket、不需要域名/证书**——VPS 上跑一个监听 `127.0.0.1:8787` 的单进程 Node.js 服务，本机通过 SSH 端口映射后，直接在 Chrome 标签页打开 **`http://127.0.0.1:8787`** 即可远程使用 VPS 上的 `dsh --profile acp`、`opencode acp` 等标准 ACP Agent。
 
 ---
 
-## 1. 设计原则（做减法）
+## 1. 设计原则
 
-1. **只用纯 HTTP，不上 WebSocket**：上行 `POST /api/rpc`（立即返回 `202`），下行 `GET /api/events`（标准 SSE，原生支持 `Last-Event-ID` 断线补帧）；兼容 `curl` 和 Chrome DevTools Network 面板直接排查。
-2. **只做 Chrome 扩展独立 Tab，不做 Side Panel、不额外建 Web 站**：点击 Chrome 扩展图标直接打开/聚焦一个独立 Tab（`chrome-extension://<id>/index.html`）；VPS 映射地址、Token、默认 Profile、工作区路径全部保存在插件自己的 `chrome.storage.local` 配置里。
-3. **只走本机 SSH 端口映射，VPS 零公网暴露**：Bridge 只绑定 `127.0.0.1:8787`，免域名、免 TLS 证书、免反向代理，直接复用现有 SSH Key 与跳板机。
-4. **严格遵循标准 ACP v1（`@agentclientprotocol/sdk`）**：不魔改协议、不假设私有扩展字段，按 `initialize` 能力协商动态适配 `dsh`、`opencode` 等不同 Agent。
+1. **浏览器零插件直开**：打开 Chrome 输入 `http://127.0.0.1:8787` 即可用（多台 VPS 映射不同端口如 `8787`、`8788`，天然按 Tab 隔离）。
+2. **纯 HTTP（POST + SSE），无 WebSocket**：上行 `POST /api/profiles/:id/rpc`（返回 `202`），下行 `GET /api/profiles/:id/events`（SSE + `Last-Event-ID` 断点补帧），`curl` 和 Chrome DevTools Network 直接可调。
+3. **VPS 零公网暴露**：只监听 `127.0.0.1:8787`，全部流量走 OpenSSH 加密隧道。
+4. **标准 ACP v1（`@agentclientprotocol/sdk`）**：前端直接用官方 `ClientSideConnection`，按 `initialize` 能力协商动态适配 `dsh`、`opencode` 等 Agent，不写死模型名或私有字段。
 
 ---
 
@@ -18,30 +18,30 @@
 ```mermaid
 flowchart LR
     subgraph Local["本机"]
-        Tab["Chrome 扩展独立 Tab\nchrome-extension://<id>/index.html\n(配置 + 会话 + 对话 + 审批 + 诊断)"]
+        Tab["Chrome 独立标签页\nhttp://127.0.0.1:8787\n(配置 + 会话 + 对话 + 审批 + 诊断)"]
         SSH["SSH 端口映射\nssh -N -L 127.0.0.1:8787:127.0.0.1:8787 user@vps"]
-        Tab <-->|"HTTP POST /api/rpc\nHTTP GET /api/events (SSE)\nAuthorization: Bearer <token>"| SSH
+        Tab <-->|"同源纯 HTTP:\nGET / (UI)\nPOST /api/profiles/:id/rpc\nGET  /api/profiles/:id/events (SSE)"| SSH
     end
 
     subgraph VPS["远程 VPS (仅监听 127.0.0.1:8787)"]
-        Bridge["packages/bridge\nNode.js 24 纯 HTTP 桥\n(Auth + Profile 管理 + Ring Buffer)"]
+        Srv["browser-acp server\nNode.js 24 (node:http)\n静态托管 web/dist + Auth + Profile 管理 + Ring Buffer"]
         subgraph Agents["ACP Agent 子进程 (stdio NDJSON)"]
             DSH["dsh --profile acp"]
             OC["opencode acp"]
         end
-        Bridge <-->|"stdin / stdout (NDJSON)"| DSH
-        Bridge <-->|"stdin / stdout (NDJSON)"| OC
+        Srv <-->|"stdin / stdout (NDJSON)"| DSH
+        Srv <-->|"stdin / stdout (NDJSON)"| OC
     end
 
-    SSH <-->|"SSH 加密隧道"| Bridge
+    SSH <-->|"SSH 加密隧道"| Srv
 ```
 
-### 仅 2 个包，职责清晰
+### 仅 2 个目录，单命令启动
 
-| 包 | 定位 | 技术选型 | 核心职责 |
-|---|---|---|---|
-| `packages/bridge` | VPS 端极薄 HTTP 桥 | Node.js 24 (`node:http`) + `zod` | 监听 `127.0.0.1:8787`；Bearer Token + CORS 校验；按 Profile 启停 ACP 子进程；`POST /api/rpc` 写 `stdin`；`GET /api/events` (SSE) 推 `stdout` 与 `stderr` 诊断事件；内存 Ring Buffer 支持 `Last-Event-ID` 重连补发；`ALLOWED_CWDS` 白名单校验 |
-| `packages/extension` | Chrome MV3 扩展 | React + Vite + TypeScript + Tailwind + `@agentclientprotocol/sdk` | 点击图标打开/聚焦独立 Tab；内置连接与 Profile 配置（存 `chrome.storage.local`）；将 `POST /api/rpc` + `SSE` 封装为标准 Web `Stream` 接入官方 `ClientSideConnection`；完整会话、流式消息、Thought、Tool Call、模型切换、权限审批与诊断 UI |
+| 目录 | 技术选型 | 职责 |
+|---|---|---|
+| `server/` | Node.js 24 (`node:http`) + TypeScript + `zod` | 监听 `127.0.0.1:8787`；托管 `web/dist` 静态文件；Bearer Token + 同源 `Origin` 校验；管理 Agent Profile 子进程；`POST /rpc` 写 `stdin`、`GET /events` (SSE) 推 `stdout` 与 `stderr`；Ring Buffer 支持 `Last-Event-ID` 补帧；`ALLOWED_CWDS` 白名单校验 |
+| `web/` | React + Vite + TypeScript + Tailwind + `@agentclientprotocol/sdk` | 浏览器直接访问的页面；配置存 `localStorage`（Token、默认 Profile、常用 `cwd`）；将 `POST /rpc` + `fetch SSE` 封装为标准 Web `Stream` 喂给官方 `ClientSideConnection`；会话管理、流式对话、Thought、Tool Call、模型切换、权限审批、诊断抽屉、IndexedDB 本地消息缓存 |
 
 ---
 
@@ -49,75 +49,58 @@ flowchart LR
 
 | 维度 | **Zed** | **OpenCode (`opencode acp`)** | **DSH (`dsh --profile acp`, 0.3.0-rc.2)** | **本仓库做法** |
 |---|---|---|---|---|
-| **协议接入** | 标杆 ACP Client | 原生 stdio ACP Server | `@agentclientprotocol/sdk@1.4.0` 标准 ACP v1 | 扩展侧直接用 `@agentclientprotocol/sdk` 的 `ClientSideConnection`，只换底层 HTTP+SSE Stream 适配 |
-| **多 Agent 切换** | `agent_servers` 配置 | 独立会话进程 | 单进程多会话 | Bridge 用 Profile 配置文件统一托管 `dsh` / `opencode` / 自定义命令 |
-| **会话恢复** | `session/load` 回放 | 独立会话 | `session/list` + `session/resume` + `session/close`（**无 `session/load` 回放**） | 按 `initialize` 返回能力动态适配；扩展用本地 IndexedDB 缓存消息历史，避免 `dsh` resume 后页面空白 |
-| **模型与推理配置** | 下拉切换 | 支持路由 | `session/set_config_option`（`model` / `reasoning_effort`） | 工具栏动态渲染服务端返回的 `configOptions`，不写死模型名 |
-| **工具与权限** | `fs/*` + `terminal/*` + `request_permission` | 工具 + 权限 | 仅 `session/request_permission`（无 `fs/*`/`terminal/*`） | 文件与命令都在 VPS 上执行；扩展重点做好 `session/request_permission` 交互审批卡片 |
-| **日志隔离** | 独立日志 | 纯净 `stdout` | `stdout` 仅走协议流量，日志走 `stderr` | Bridge 单独以 `event: diag` 转发 `stderr`，绝不污染 JSON-RPC 流 |
+| **协议接入** | 标杆 ACP Client | 原生 stdio ACP Server | `@agentclientprotocol/sdk@1.4.0` 标准 ACP v1 | 前端直接用 `@agentclientprotocol/sdk` 的 `ClientSideConnection`，只替换底层 Stream 为 HTTP+SSE |
+| **多 Agent 切换** | `agent_servers` 配置 | 独立会话进程 | 单进程多会话 | 服务端配置文件统一管理 `dsh` / `opencode` / 自定义命令 Profile |
+| **会话恢复** | `session/load` 回放 | 独立会话 | `session/list` + `session/resume` + `session/close`（**无 `session/load` 回放**） | 按 `initialize` 能力动态适配；前端用 IndexedDB 缓存消息记录，避免 `dsh` resume 后页面无历史 |
+| **模型与推理配置** | 下拉切换 | 支持路由 | `session/set_config_option`（`model` / `reasoning_effort`） | 工具栏动态渲染服务端返回的 `configOptions` |
+| **权限与工具** | `fs/*` + `terminal/*` + `request_permission` | 工具 + 权限 | 仅 `session/request_permission` | 所有文件/命令均在 VPS 执行；页面重点做好 `session/request_permission` 交互审批卡片 |
+| **日志隔离** | 独立日志 | 纯净 `stdout` | `stdout` 仅走协议流，`stderr` 走日志 | 服务端将 `stderr` 单独作为 SSE `event: diag` 推给前端诊断抽屉 |
 
 ---
 
-## 4. 纯 HTTP 桥接接口约定（`packages/bridge`）
+## 4. 纯 HTTP 接口约定
 
-所有接口均只监听 `127.0.0.1`（默认端口 `8787`），除 `/api/health` 外均需携带 `Authorization: Bearer <token>`，并开启严格 CORS（允许 `chrome-extension://*`）：
+监听 `127.0.0.1:8787`；除 `GET /`（静态页）和 `GET /api/health` 外，全部 `/api/*` 要求携带 `Authorization: Bearer <token>`，并拒绝非同源 `Origin`（彻底防本机其他网页跨站调用）：
 
 | 方法与路径 | 说明 |
 |---|---|
-| `GET /api/health` | 连通性探测（返回 `{ ok: true, version, uptimeSec }`） |
-| `GET /api/profiles` | 返回已配置的 Agent Profile 列表及当前进程运行状态 |
+| `GET /` 及静态资源 | 托管编译后的前端页面（`web/dist`） |
+| `GET /api/health` | 连通性检查 `{ ok: true, version, uptimeSec }` |
+| `GET /api/profiles` | 返回可用 Agent Profile 列表及运行状态 |
 | `POST /api/profiles/:id/start` | 启动（或复用）指定 Profile 的 ACP 子进程 |
-| `POST /api/profiles/:id/stop` | 停稳式关闭指定 Profile 子进程（cancel → drain → SIGTERM） |
-| `POST /api/profiles/:id/rpc` | 接收一条标准 ACP JSON-RPC 2.0 消息（客户端请求、通知、或对 `request_permission` 的响应），写入对应子进程 `stdin`，立即返回 `202 Accepted` |
-| `GET /api/profiles/:id/events` | 标准 SSE（`text/event-stream`），支持 `Last-Event-ID` 断点补发：<br>• `event: acp` + `id: <seq>` + `data: <JSON-RPC 2.0 原文>`<br>• `event: diag` + `data: {"stream":"stderr"\|"lifecycle","text":"...","ts":...}`<br>• 每 15s 发送注释心跳 `: keepalive\n\n` 防止 SSH 隧道静默超时 |
+| `POST /api/profiles/:id/stop` | 停稳式关闭指定 Profile 子进程 |
+| `POST /api/profiles/:id/rpc` | 发送一条 ACP JSON-RPC 2.0 消息（客户端请求、通知、或权限审批响应）到子进程 `stdin`，立即返回 `202 Accepted` |
+| `GET /api/profiles/:id/events` | 标准 SSE（`text/event-stream`），支持 `Last-Event-ID` 断点补发：<br>• `event: acp` + `id: <seq>` + `data: <JSON-RPC 2.0 原文>`<br>• `event: diag` + `data: {"stream":"stderr"\|"lifecycle","text":"...","ts":...}`<br>• 每 15s 注释心跳 `: keepalive\n\n` 保活 SSH 隧道 |
 
-### 扩展侧与 `@agentclientprotocol/sdk` 的无缝对接
+### 前端如何接入 `@agentclientprotocol/sdk`
 
-`ClientSideConnection` 仅依赖 Web 标准的 `ReadableStream / WritableStream`：
-- **`writable`**：每次 `write(msg)` 调用 `fetch(baseUrl + '/api/profiles/' + id + '/rpc', { method: 'POST', headers: { Authorization, 'Content-Type': 'application/json' }, body: JSON.stringify(msg) })`。
-- **`readable`**：用 `fetch(baseUrl + '/api/profiles/' + id + '/events', { headers: { Authorization, 'Last-Event-ID': lastSeq } })` 消费 SSE 字节流，解析 `event: acp` 的 `data:` JSON 并 `controller.enqueue(msg)`；遇到断线自动指数退避重连并带上次收到的 `Last-Event-ID`。
-
-> **为何用 `fetch` 消费 SSE 而不用浏览器原生 `EventSource`？**
-> 原生 `EventSource` 无法自定义 `Authorization: Bearer <token>` 请求头；用 `fetch` + `ReadableStream` 读取 SSE 既能带标准 Header（无需把 Token 放 URL），又天然受 CORS 预检保护，彻底防本机恶意网页跨站劫持。
+用 `fetch` 消费 SSE（而不是原生 `EventSource`），从而可以带 `Authorization: Bearer <token>` Header：
+- `writable`：`write(msg)` → `POST /api/profiles/:id/rpc`
+- `readable`：`fetch('/api/profiles/' + id + '/events', { headers: { Authorization, 'Last-Event-ID': lastSeq } })` 解析 `event: acp` 行 → `controller.enqueue(msg)`；断线自动退避重连。
 
 ---
 
-## 5. Chrome MV3 扩展极简清单
+## 5. 本机使用方式
 
-```json
-{
-  "manifest_version": 3,
-  "name": "Browser ACP Client",
-  "version": "0.1.0",
-  "permissions": ["storage"],
-  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],
-  "background": { "service_worker": "background.js", "type": "module" },
-  "action": { "default_title": "Open ACP Client" }
-}
-```
-
-- `background.js` 仅约 15 行：监听 `chrome.action.onClicked`，若已有扩展 Tab 则聚焦，否则 `chrome.tabs.create({ url: chrome.runtime.getURL('index.html') })`。
-- `index.html` 是完整的全屏独立页：
-  - **插件内置配置抽屉**（存 `chrome.storage.local`）：Bridge 地址（默认 `http://127.0.0.1:8787`）、Token、SSH 隧道命令一键复制、Agent Profile 选择、工作区 `cwd`。
-  - **主界面**：左侧会话列表 + 中间流式对话/Thought/Tool Call/审批卡片 + 顶部模型与思考强度选择器 + 底部 `stderr` 诊断抽屉。
+1. **VPS 启动服务**（首次启动自动生成 Token 打印到终端并写入 `~/.config/browser-acp-client/token`）：
+   ```bash
+   pnpm start
+   ```
+2. **本机建立 SSH 端口映射**：
+   ```bash
+   ssh -N \
+     -o ServerAliveInterval=15 \
+     -o ServerAliveCountMax=3 \
+     -o ExitOnForwardFailure=yes \
+     -L 127.0.0.1:8787:127.0.0.1:8787 \
+     user@your-vps
+   ```
+3. **Chrome 直接打开**：`http://127.0.0.1:8787`，填入一次 Token（自动存 `localStorage`），选 `dsh` 或 `opencode` 即可开始对话。
 
 ---
 
-## 6. 本机 SSH 端口映射建议命令
+## 6. 实施路线图
 
-```bash
-ssh -N \
-  -o ServerAliveInterval=15 \
-  -o ServerAliveCountMax=3 \
-  -o ExitOnForwardFailure=yes \
-  -L 127.0.0.1:8787:127.0.0.1:8787 \
-  user@your-vps
-```
-
----
-
-## 7. 实施路线图
-
-- **M1（最小闭环）**：实现 `packages/bridge`（纯 HTTP + SSE + Token + `dsh`/`opencode` Profile）+ `packages/extension`（独立 Tab + 配置页 + `initialize`/`session/new`/`session/prompt`/`session/cancel`/`request_permission`），先用本机 `dsh --profile acp` 实测跑通。
-- **M2（多会话与配置）**：`session/list` / `session/resume` / `session/close`、`session/set_config_option`（模型与思考强度）、IndexedDB 消息持久化、断线 `Last-Event-ID` 补帧。
-- **M3（渲染与体验打磨）**：Thought 折叠块、Tool Call 参数/输出与 Diff 高亮、上下文用量条、`stderr` 诊断面板、多配置集（支持在插件里切换多台 VPS 映射端口，如 `8787` / `8788`）。
+- **M1（最小闭环）**：`server/`（纯 HTTP + SSE + Token + `dsh`/`opencode` Profile）+ `web/`（连接配置 + `initialize`/`session/new`/`session/prompt`/`session/cancel`/`request_permission`），先用本机 `dsh --profile acp` 实测跑通。
+- **M2（多会话与配置）**：`session/list` / `session/resume` / `session/close`、`session/set_config_option`（模型与思考强度）、IndexedDB 消息历史、断线 `Last-Event-ID` 补帧。
+- **M3（体验打磨）**：Thought 折叠块、Tool Call 参数/输出与 Diff 高亮、上下文用量条、`stderr` 诊断面板。
