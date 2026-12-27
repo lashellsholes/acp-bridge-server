@@ -1,6 +1,6 @@
-# `browser-acp-client` 架构方案
+# `web-acp-bridge` 架构方案
 
-本文档定义 `browser-acp-client` 的完整工程架构：**零 Chrome 插件、纯 HTTP（POST + SSE）、本机 SSH 端口映射直开 `http://127.0.0.1:8787`**，用于在浏览器中统一管理和调用远程 VPS 上**已经登录好的各类 ACP 服务**（**Devin / Codex / Cursor / DSH / OpenCode / 自定义 Provider**）。
+本文档定义 `web-acp-bridge` 的完整工程架构：**零 Chrome 插件、纯 HTTP（POST + SSE）、本机 SSH 端口映射直开 `http://127.0.0.1:8787`**，用于在浏览器中统一管理和调用远程 VPS 上**已经登录好的各类 ACP 服务**（**Devin / Codex / Cursor / DSH / OpenCode / 自定义 Provider**）。
 
 ---
 
@@ -26,7 +26,7 @@ flowchart LR
 
     subgraph VPS["远程 VPS (仅监听 127.0.0.1:8787)"]
         Srv["server/ (Node.js 24 node:http)\n静态托管 web/dist + Config 持久化\n+ Auth + 进程托管 + Ring Buffer"]
-        Cfg["~/.config/browser-acp-client/config.json\n(Providers / Allowed CWDs / MCP / 权限策略)"]
+        Cfg["~/.config/web-acp-bridge/config.json\n(Providers / Allowed CWDs / MCP / 权限策略)"]
         Srv <--> Cfg
         subgraph Agents["已登录的 ACP Agent 子进程 (stdio NDJSON)"]
             Devin["devin acp"]
@@ -93,13 +93,13 @@ Web UI 顶部固定提供 **「⚙️ 设置 / Providers」** 入口（独立设
 4. **MCP Servers 预设**
    - 维护常用 `stdio` / `http` MCP Server 定义，新建会话时按需勾选传入 `session/new` 的 `mcpServers`。
 
-### VPS 配置文件结构（`~/.config/browser-acp-client/config.json`）
+### VPS 配置文件结构（`~/.config/web-acp-bridge/config.json`）
 
 ```json
 {
   "version": 1,
   "allowedCwds": ["/home/yser/Projects"],
-  "favoriteCwds": ["/home/yser/Projects/browser-acp-client"],
+  "favoriteCwds": ["/home/yser/Projects/web-acp-bridge"],
   "defaultProviderId": "dsh",
   "permissionPolicy": "ask",
   "mcpPresets": [],
