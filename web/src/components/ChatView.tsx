@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -337,6 +337,7 @@ export const ChatView: React.FC<Props> = ({
   onResolvePermission,
 }) => {
   const bodyRef = useRef<HTMLDivElement | null>(null);
+  const composerCardRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -344,10 +345,53 @@ export const ChatView: React.FC<Props> = ({
   const [showToBottom, setShowToBottom] = useState(false);
   const [copiedId, setCopiedId] = useState<string>('');
   const [draggingSide, setDraggingSide] = useState<'left' | 'right' | null>(null);
+  const [handleXs, setHandleXs] = useState<{ left: number; right: number } | null>(null);
   const [activeTurn, setActiveTurn] = useState<number | null>(null);
   const [flashMsgId, setFlashMsgId] = useState<string>('');
 
   const isHero = messages.length === 0;
+
+  // Measure the actual rendered composer-card horizontal edges so both resize handles
+  // sit at the exact same pixel distance from the bottom input box on every OS / width.
+  const syncHandlePositions = useCallback(() => {
+    const bodyEl = bodyRef.current;
+    const cardEl = composerCardRef.current;
+    if (!bodyEl || !cardEl) return;
+    const bodyRect = bodyEl.getBoundingClientRect();
+    const cardRect = cardEl.getBoundingClientRect();
+    if (cardRect.width <= 0 || bodyRect.width <= 0) return;
+
+    const gap = 14;
+    const leftEdge = cardRect.left - bodyRect.left;
+    const rightEdge = cardRect.right - bodyRect.left;
+    // Clamp the gap symmetrically if container is very tight so left & right gaps remain equal
+    const maxGapLeft = Math.max(4, leftEdge - 24);
+    const maxGapRight = Math.max(4, bodyRect.width - rightEdge - 12);
+    const actualGap = Math.min(gap, maxGapLeft, maxGapRight);
+
+    const nextLeft = Math.round((leftEdge - actualGap) * 2) / 2;
+    const nextRight = Math.round((rightEdge + actualGap) * 2) / 2;
+    setHandleXs((prev) =>
+      prev && prev.left === nextLeft && prev.right === nextRight
+        ? prev
+        : { left: nextLeft, right: nextRight },
+    );
+  }, []);
+
+  useLayoutEffect(() => {
+    syncHandlePositions();
+    const bodyEl = bodyRef.current;
+    const cardEl = composerCardRef.current;
+    if (!bodyEl || !cardEl || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => syncHandlePositions());
+    ro.observe(bodyEl);
+    ro.observe(cardEl);
+    window.addEventListener('resize', syncHandlePositions);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', syncHandlePositions);
+    };
+  }, [syncHandlePositions, chatWidth, isHero]);
 
   // Build paragraph/turn index items pairing each user prompt with its following assistant response
   const turnItems = useMemo<TurnIndexItem[]>(() => {
@@ -577,7 +621,7 @@ export const ChatView: React.FC<Props> = ({
   };
 
   const renderComposerCard = (heroMode: boolean) => (
-    <div className="composer-card">
+    <div ref={composerCardRef} className="composer-card">
       <textarea
         ref={textareaRef}
         className={`composer-textarea ${heroMode ? 'hero-textarea' : ''}`}
@@ -680,20 +724,26 @@ export const ChatView: React.FC<Props> = ({
 
   return (
     <div ref={bodyRef} className="chat-body" style={widthStyle}>
-      <div
-        className="width-handle left"
-        data-dragging={draggingSide === 'left' ? 'true' : undefined}
-        title="拖动调整对话区域宽度（双击恢复自适应）"
-        onPointerDown={startWidthDrag('left')}
-        onDoubleClick={() => onChatWidthChange(null)}
-      />
-      <div
-        className="width-handle right"
-        data-dragging={draggingSide === 'right' ? 'true' : undefined}
-        title="拖动调整对话区域宽度（双击恢复自适应）"
-        onPointerDown={startWidthDrag('right')}
-        onDoubleClick={() => onChatWidthChange(null)}
-      />
+      {handleXs && (
+        <>
+          <div
+            className="width-handle left"
+            style={{ left: `${handleXs.left}px` }}
+            data-visible={draggingSide !== null ? 'true' : undefined}
+            title="拖动调整对话区域宽度（双击恢复自适应）"
+            onPointerDown={startWidthDrag('left')}
+            onDoubleClick={() => onChatWidthChange(null)}
+          />
+          <div
+            className="width-handle right"
+            style={{ left: `${handleXs.right}px` }}
+            data-visible={draggingSide !== null ? 'true' : undefined}
+            title="拖动调整对话区域宽度（双击恢复自适应）"
+            onPointerDown={startWidthDrag('right')}
+            onDoubleClick={() => onChatWidthChange(null)}
+          />
+        </>
+      )}
       <div
         ref={scrollRef}
         className={`chat-scroll ${isHero ? 'hero-mode' : ''}`}

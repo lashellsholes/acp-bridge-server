@@ -836,7 +836,7 @@ button {
 .width-handle {
   position: absolute;
   top: 0;
-  bottom: 120px;
+  bottom: 110px;
   width: 14px;
   z-index: 6;
   cursor: col-resize;
@@ -844,22 +844,13 @@ button {
   display: flex;
   align-items: center;
   justify-content: center;
-}
-
-.width-handle.left {
-  left: max(30px, calc(50% - 2.5px - var(--composer-max-width) / 2 - 12px));
   transform: translateX(-50%);
-}
-
-.width-handle.right {
-  right: max(35px, calc(50% + 2.5px - var(--composer-max-width) / 2 - 12px));
-  transform: translateX(50%);
 }
 
 .width-handle::after {
   content: '';
   width: 3px;
-  height: 72px;
+  height: 76px;
   border-radius: 999px;
   background: var(--scrollbar-thumb-hover);
   opacity: 0;
@@ -868,10 +859,10 @@ button {
 }
 
 .width-handle:hover::after,
-.width-handle[data-dragging]::after {
+.width-handle[data-visible='true']::after {
   opacity: 1;
   background: var(--accent);
-  height: 112px;
+  height: 116px;
 }
 
 .chat-scroll {
