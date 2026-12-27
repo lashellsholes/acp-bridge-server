@@ -1,4 +1,4 @@
-# web-acp-bridge
+# acp-bridge-server
 
 极简的 **浏览器直连 + 纯 HTTP（POST + SSE）** ACP（Agent Client Protocol）双模平台，同时具备两类能力：
 
@@ -24,7 +24,7 @@ VPS 127.0.0.1:8787 (server/: 静态 UI + Provider/Settings CRUD + 统一 ACP 调
 ## 仓库结构
 
 ```text
-web-acp-bridge/
+acp-bridge-server/
 ├── docs/
 │   └── ARCHITECTURE.md       # 双模架构方案、Provider 模型、内置 ACP Server 与 HTTP/SSE 约定
 ├── server/                   # VPS 单进程 HTTP 服务 + stdio Bridge + 内置 Direct-API ACP Server

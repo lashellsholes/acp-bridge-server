@@ -1,6 +1,6 @@
-# `web-acp-bridge` 架构方案（双模：外部 ACP Bridge + 内置直连 API 的 ACP Server）
+# `acp-bridge-server` 架构方案（双模：外部 ACP Bridge + 内置直连 API 的 ACP Server）
 
-本文档定义 `web-acp-bridge` 的完整架构：**零 Chrome 插件、纯 HTTP（POST + SSE）、本机 SSH 端口映射直开 `http://127.0.0.1:8787`**，同时支持两种 Provider 形态并统一到同一套标准 ACP v1 协议界面：
+本文档定义 `acp-bridge-server` 的完整架构：**零 Chrome 插件、纯 HTTP（POST + SSE）、本机 SSH 端口映射直开 `http://127.0.0.1:8787`**，同时支持两种 Provider 形态并统一到同一套标准 ACP v1 协议界面：
 
 - **Mode A · 外部 ACP CLI Bridge（`kind: "stdio"`）**：调用 VPS 上已经登录好的 `gemini --acp`、`devin acp`、`codex-acp`、`agent acp`（Cursor）、`dsh --profile acp`、`opencode acp` 或任意自定义 ACP CLI。
 - **Mode B · 内置直连 API 的 ACP Server（`kind: "direct-api"`）**：使用 `@agentclientprotocol/sdk` 的 `AgentSideConnection` 实现标准 ACP v1 Server，**直接请求你配置好的大模型 API 地址**（OpenAI 兼容接口 / Anthropic / Gemini 原生接口），既可直接在 Web UI 里使用，也支持 `--acp-server` 模式以标准 `stdio` 暴露给 Zed / JetBrains 等外部 ACP 客户端。
@@ -12,7 +12,7 @@
 1. **一套协议通吃双模**：无论后端是外部 CLI 还是内置直连 API，往上暴露的都是**完全一致的标准 ACP v1 JSON-RPC 2.0 协议**，前端零分支特判。
 2. **浏览器直开、零插件、纯 HTTP（POST + SSE）**：无 WebSocket；上行 `POST /api/providers/:id/rpc`（返回 `202`），下行 `GET /api/providers/:id/events`（SSE + `Last-Event-ID` 断点补帧）。
 3. **VPS 零公网暴露**：只监听 `127.0.0.1:8787`，走 OpenSSH 端口映射，附带 Bearer Token + 严格同源 `Origin` 校验。
-4. **Web 设置中心全托管**：在浏览器页面内手动增删改任意 `stdio` Provider 或 `direct-api` Provider，持久化到 VPS `~/.config/web-acp-bridge/config.json`，并支持一键「🔌 测试连通性 / ACP 握手」。
+4. **Web 设置中心全托管**：在浏览器页面内手动增删改任意 `stdio` Provider 或 `direct-api` Provider，持久化到 VPS `~/.config/acp-bridge-server/config.json`，并支持一键「🔌 测试连通性 / ACP 握手」。
 
 ---
 
@@ -28,7 +28,7 @@ flowchart LR
 
     subgraph VPS["远程 VPS (仅监听 127.0.0.1:8787)"]
         Srv["server/ (Node.js 24 node:http)\n静态托管 + Config 持久化 + Auth + Ring Buffer"]
-        Cfg["~/.config/web-acp-bridge/config.json"]
+        Cfg["~/.config/acp-bridge-server/config.json"]
         Srv <--> Cfg
 
         subgraph Transport["统一 AcpTransport 抽象层"]
@@ -116,10 +116,12 @@ flowchart LR
 - **`toolsMode`（两种运行档位）**：
   - **`"chat-only"`**：纯对话 + 流式思考（`reasoning_content` → ACP `agent_thought_chunk`）+ 流式正文（`agent_message_chunk`），无任何本地文件/命令权限，轻量零风险。
   - **`"coding-agent"`**：内置精简工具循环（`read_file`、`list_dir`、`search_files`、`write_file`、`edit_file`、`run_shell`），所有路径受 `allowedCwds` 校验，其中**写文件与执行命令前强制发标准 ACP `session/request_permission`** 等待页面人工审批（也可按全局策略放行只读工具）。
-- **独立 `stdio` ACP Server 导出能力**：
+- **独立 `stdio` ACP Server 与 Zed 接入能力**：
   - 内置 `DirectApiAcpServer` 基于官方 `AgentSideConnection` 编写，只依赖一对标准 Web `ReadableStream / WritableStream`：
     - 在 Web 服务内：接内存 `TransformStream`，零子进程开销直接走 HTTP+SSE；
-    - 命令行启动 `node server/dist/cli.js --acp-server --provider deepseek-api`：直接接 `process.stdin / process.stdout`，可立刻配置进 **Zed** 或 **JetBrains** 当外部 ACP Agent 使用！
+    - 命令行启动 `node server/dist/cli.js --acp-server --provider deepseek-api`：直接接 `process.stdin / process.stdout`，可立刻通过 `"type": "custom"` 配进 **Zed / JetBrains**（支持 Remote SSH 或 `ssh -T` 透传）；
+    - 命令行启动 `node server/dist/cli.js --stdio-proxy --url http://127.0.0.1:8787 --provider <id>`：作为极薄本地 `stdio ↔ HTTP+SSE` 垫片，让本机 Zed 直接复用已映射的 `127.0.0.1:8787` 服务。
+  - Web 设置页每个 Provider 卡片内置 **「📋 复制 Zed 配置」** 按钮，一键生成可粘进 `~/.config/zed/settings.json` 的 `agent_servers` 片段。
 
 ---
 
