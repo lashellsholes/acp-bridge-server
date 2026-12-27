@@ -414,9 +414,57 @@ button {
 }
 
 .composer-wrap {
-  padding: 12px 22px 16px;
+  padding: 10px 22px 15px;
   border-top: 1px solid var(--border);
   background: var(--panel);
+}
+
+.composer-toolbar {
+  max-width: 920px;
+  margin: 0 auto 8px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ctrl-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: #0f172a;
+  font-size: 12px;
+}
+
+.ctrl-pill:focus-within {
+  border-color: var(--accent);
+}
+
+.ctrl-pill-label {
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.ctrl-pill-select {
+  background: transparent;
+  border: none;
+  outline: none;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  max-width: 210px;
+}
+
+.ctrl-pill-select option,
+.ctrl-pill-select optgroup {
+  background: #0f172a;
+  color: var(--text);
 }
 
 .composer-inner {

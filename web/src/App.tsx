@@ -11,11 +11,51 @@ import {
   ConfigOptionItem,
   DiagEvent,
   PendingPermission,
+  PermissionPolicy,
   PresetTemplate,
   PublicProvider,
   SessionSummary,
   ToolCallItem,
 } from './types';
+
+function extractConfigOptions(res: any): ConfigOptionItem[] {
+  if (!res || typeof res !== 'object') return [];
+  if (Array.isArray(res.configOptions) && res.configOptions.length > 0) {
+    return res.configOptions.map((o: any) => ({ ...o, source: 'configOption' as const }));
+  }
+  const out: ConfigOptionItem[] = [];
+  if (res.models && Array.isArray(res.models.availableModels) && res.models.availableModels.length > 0) {
+    out.push({
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      currentValue: String(res.models.currentModelId || res.models.availableModels[0].modelId || ''),
+      options: res.models.availableModels.map((m: any) => ({
+        value: String(m.modelId),
+        name: String(m.name || m.modelId),
+        description: m.description ?? null,
+      })),
+      source: 'legacyModel',
+    });
+  }
+  if (res.modes && Array.isArray(res.modes.availableModes) && res.modes.availableModes.length > 0) {
+    out.push({
+      id: 'mode',
+      name: 'Mode',
+      category: 'mode',
+      type: 'select',
+      currentValue: String(res.modes.currentModeId || res.modes.availableModes[0].id || ''),
+      options: res.modes.availableModes.map((m: any) => ({
+        value: String(m.id),
+        name: String(m.name || m.id),
+        description: m.description ?? null,
+      })),
+      source: 'legacyMode',
+    });
+  }
+  return out;
+}
 
 function historyStorageKey(providerId: string, sessionId: string) {
   return `acp_history:${providerId}:${sessionId}`;
@@ -69,6 +109,7 @@ export function App() {
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [cwdInput, setCwdInput] = useState<string>('');
   const [configOptions, setConfigOptions] = useState<ConfigOptionItem[]>([]);
+  const [configBusyId, setConfigBusyId] = useState<string>('');
   const [usage, setUsage] = useState<{ used: number; size: number } | null>(null);
 
   const [messages, setMessages] = useState<ChatTurnItem[]>([]);
@@ -167,7 +208,17 @@ export function App() {
     const kind = upd.sessionUpdate;
 
     if (kind === 'config_option_update' && Array.isArray(upd.configOptions)) {
-      setConfigOptions(upd.configOptions);
+      setConfigOptions(upd.configOptions.map((o: any) => ({ ...o, source: 'configOption' as const })));
+      return;
+    }
+    if (kind === 'current_mode_update' && typeof upd.currentModeId === 'string') {
+      setConfigOptions((prev) =>
+        prev.map((opt) =>
+          opt.category === 'mode' || opt.id === 'mode'
+            ? { ...opt, currentValue: upd.currentModeId }
+            : opt,
+        ),
+      );
       return;
     }
     if (kind === 'usage_update') {
@@ -335,27 +386,57 @@ export function App() {
 
       try {
         const initRes = await client.connect();
+        if (clientRef.current !== client) return;
         setAgentTitle(
           `${initRes.agentInfo?.title || initRes.agentInfo?.name || providerId}${
             initRes.agentInfo?.version ? ` v${initRes.agentInfo.version}` : ''
           }`,
         );
         await loadMetadata();
+        if (clientRef.current !== client) return;
 
         // Try fetching persisted sessions if advertised by agent
+        let existingSessions: SessionSummary[] = [];
         if ((initRes.agentCapabilities as any)?.sessionCapabilities?.list) {
           try {
             const listRes = await client.conn!.listSessions({});
-            setSessions(
-              (listRes.sessions || []).map((s) => ({
-                sessionId: s.sessionId,
-                cwd: s.cwd,
-                title: s.title || s.sessionId.slice(0, 12),
-                updatedAt: s.updatedAt || undefined,
-              })),
-            );
+            existingSessions = (listRes.sessions || []).map((s) => ({
+              sessionId: s.sessionId,
+              cwd: s.cwd,
+              title: s.title || s.sessionId.slice(0, 12),
+              updatedAt: s.updatedAt || undefined,
+            }));
+            if (clientRef.current === client) {
+              setSessions(existingSessions);
+            }
           } catch {
             // optional
+          }
+        }
+
+        // Auto-create an active session immediately so Model / Effort / Mode controls appear right away
+        const targetCwd =
+          prov?.defaultCwd ||
+          settingsRef.current.favoriteCwds?.[0] ||
+          settingsRef.current.allowedCwds?.[0] ||
+          '/';
+        try {
+          const sessRes = await client.conn!.newSession({ cwd: targetCwd, mcpServers: [] });
+          if (clientRef.current !== client) return;
+          setActiveSessionId(sessRes.sessionId);
+          setCwdInput(targetCwd);
+          setConfigOptions(extractConfigOptions(sessRes));
+          setSessions((prev) => [
+            { sessionId: sessRes.sessionId, cwd: targetCwd, title: '新对话', updatedAt: new Date().toISOString() },
+            ...prev.filter((s) => s.sessionId !== sessRes.sessionId),
+          ]);
+        } catch (sessErr) {
+          if (clientRef.current === client) {
+            const smsg = sessErr instanceof Error ? sessErr.message : String(sessErr);
+            setDiagEvents((prev) => [
+              ...prev,
+              { stream: 'lifecycle', text: `Auto newSession failed: ${smsg}`, ts: Date.now() },
+            ]);
           }
         }
       } catch (err) {
@@ -389,9 +470,7 @@ export function App() {
       setActiveSessionId(res.sessionId);
       setMessages([]);
       setUsage(null);
-      if (Array.isArray(res.configOptions)) {
-        setConfigOptions(res.configOptions as ConfigOptionItem[]);
-      }
+      setConfigOptions(extractConfigOptions(res));
       setSessions((prev) => [
         { sessionId: res.sessionId, cwd: targetCwd, title: '新对话', updatedAt: new Date().toISOString() },
         ...prev.filter((s) => s.sessionId !== res.sessionId),
@@ -419,14 +498,12 @@ export function App() {
       if (caps.loadSession) {
         setMessages([]);
         const res = await client.conn.loadSession({ sessionId: s.sessionId, cwd: s.cwd, mcpServers: [] });
-        if (res && Array.isArray((res as any).configOptions)) {
-          setConfigOptions((res as any).configOptions);
-        }
+        const extracted = extractConfigOptions(res);
+        if (extracted.length > 0) setConfigOptions(extracted);
       } else if (caps.sessionCapabilities?.resume) {
         const res = await client.conn.resumeSession({ sessionId: s.sessionId, cwd: s.cwd, mcpServers: [] });
-        if (res && Array.isArray((res as any).configOptions)) {
-          setConfigOptions((res as any).configOptions);
-        }
+        const extracted = extractConfigOptions(res);
+        if (extracted.length > 0) setConfigOptions(extracted);
         setMessages(loadLocalHistory(activeProviderId, s.sessionId));
       } else {
         setMessages(loadLocalHistory(activeProviderId, s.sessionId));
@@ -516,24 +593,65 @@ export function App() {
     if (pendingPerm) pendingPerm.resolve(null);
   };
 
-  const handleSetConfigOption = async (configId: string, value: string) => {
+  const handleSetConfigOption = async (
+    configId: string,
+    value: string,
+    source?: ConfigOptionItem['source'],
+  ) => {
     const client = clientRef.current;
     if (!client?.conn || !activeSessionId) return;
+    setConfigBusyId(configId);
     try {
-      const res = await client.conn.setSessionConfigOption({
-        sessionId: activeSessionId,
-        configId,
-        value,
-      });
-      if (Array.isArray(res.configOptions)) {
-        setConfigOptions(res.configOptions as ConfigOptionItem[]);
+      if (source === 'legacyMode') {
+        await client.conn.setSessionMode({ sessionId: activeSessionId, modeId: value });
+        setConfigOptions((prev) =>
+          prev.map((opt) => (opt.id === configId ? { ...opt, currentValue: value } : opt)),
+        );
+      } else if (source === 'legacyModel' && typeof (client.conn as any).unstable_setSessionModel === 'function') {
+        await (client.conn as any).unstable_setSessionModel({ sessionId: activeSessionId, modelId: value });
+        setConfigOptions((prev) =>
+          prev.map((opt) => (opt.id === configId ? { ...opt, currentValue: value } : opt)),
+        );
+      } else {
+        const res = await client.conn.setSessionConfigOption({
+          sessionId: activeSessionId,
+          configId,
+          value,
+        });
+        const nextOpts = extractConfigOptions(res);
+        if (nextOpts.length > 0) {
+          setConfigOptions(nextOpts);
+        } else {
+          setConfigOptions((prev) =>
+            prev.map((opt) => (opt.id === configId ? { ...opt, currentValue: value } : opt)),
+          );
+        }
       }
     } catch (err) {
       setDiagEvents((prev) => [
         ...prev,
         {
           stream: 'lifecycle',
-          text: `切换配置失败: ${err instanceof Error ? err.message : String(err)}`,
+          text: `切换配置 (${configId}=${value}) 失败: ${err instanceof Error ? err.message : String(err)}`,
+          ts: Date.now(),
+        },
+      ]);
+    } finally {
+      setConfigBusyId('');
+    }
+  };
+
+  const handleChangePermissionPolicy = async (policy: PermissionPolicy) => {
+    setSettings((prev) => ({ ...prev, permissionPolicy: policy }));
+    try {
+      const res = await api.updateSettings({ permissionPolicy: policy });
+      setSettings(res.settings);
+    } catch (err) {
+      setDiagEvents((prev) => [
+        ...prev,
+        {
+          stream: 'lifecycle',
+          text: `更新审批策略失败: ${err instanceof Error ? err.message : String(err)}`,
           ts: Date.now(),
         },
       ]);
@@ -755,13 +873,17 @@ export function App() {
             sessionId={activeSessionId}
             cwd={cwdInput}
             configOptions={configOptions}
+            configBusyId={configBusyId}
+            permissionPolicy={settings.permissionPolicy}
             usage={usage}
             pendingPermission={pendingPerm}
             promptText={promptText}
             onPromptTextChange={setPromptText}
             onSend={() => void handleSend()}
             onCancel={() => void handleCancel()}
-            onSetConfigOption={(id, v) => void handleSetConfigOption(id, v)}
+            onNewSession={() => void handleNewSession()}
+            onSetConfigOption={(id, v, src) => void handleSetConfigOption(id, v, src)}
+            onChangePermissionPolicy={(pol) => void handleChangePermissionPolicy(pol)}
             onResolvePermission={(optId) => pendingPerm?.resolve(optId)}
             onToggleDiag={() => setDiagOpen((o) => !o)}
             diagCount={diagEvents.length}

@@ -9,7 +9,42 @@ import {
   Wrench,
   XCircle,
 } from 'lucide-react';
-import { ChatTurnItem, ConfigOptionItem, PendingPermission } from '../types';
+import {
+  ChatTurnItem,
+  ConfigOptionItem,
+  ConfigSelectChoice,
+  ConfigSelectGroup,
+  ConfigSelectOptionEntry,
+  PendingPermission,
+  PermissionPolicy,
+} from '../types';
+
+function isOptionGroup(entry: ConfigSelectOptionEntry): entry is ConfigSelectGroup {
+  return 'options' in entry && Array.isArray((entry as ConfigSelectGroup).options);
+}
+
+function findChoiceDescription(options: ConfigSelectOptionEntry[] | undefined, value: string): string {
+  if (!options) return '';
+  for (const entry of options) {
+    if (isOptionGroup(entry)) {
+      const hit = entry.options.find((o) => o.value === value);
+      if (hit?.description) return hit.description;
+    } else if (entry.value === value && entry.description) {
+      return entry.description;
+    }
+  }
+  return '';
+}
+
+function getConfigLabel(opt: ConfigOptionItem): string {
+  const cat = (opt.category || opt.id || '').toLowerCase();
+  if (cat === 'model') return '模型';
+  if (cat === 'thought_level' || cat === 'reasoning_effort' || cat.includes('effort')) return 'Effort';
+  if (cat === 'mode') return '权限模式';
+  if (cat === 'collaboration_mode') return '协作';
+  if (cat === 'tools_mode') return '工具模式';
+  return opt.name || opt.id;
+}
 
 interface Props {
   messages: ChatTurnItem[];
@@ -18,13 +53,17 @@ interface Props {
   sessionId: string | null;
   cwd: string;
   configOptions: ConfigOptionItem[];
+  configBusyId: string;
+  permissionPolicy: PermissionPolicy;
   usage: { used: number; size: number } | null;
   pendingPermission: PendingPermission | null;
   promptText: string;
   onPromptTextChange: (v: string) => void;
   onSend: () => void;
   onCancel: () => void;
-  onSetConfigOption: (configId: string, value: string) => void;
+  onNewSession: () => void;
+  onSetConfigOption: (configId: string, value: string, source?: ConfigOptionItem['source']) => void;
+  onChangePermissionPolicy: (policy: PermissionPolicy) => void;
   onResolvePermission: (optionId: string | null) => void;
   onToggleDiag: () => void;
   diagCount: number;
@@ -68,13 +107,17 @@ export const ChatView: React.FC<Props> = ({
   sessionId,
   cwd,
   configOptions,
+  configBusyId,
+  permissionPolicy,
   usage,
   pendingPermission,
   promptText,
   onPromptTextChange,
   onSend,
   onCancel,
+  onNewSession,
   onSetConfigOption,
+  onChangePermissionPolicy,
   onResolvePermission,
   onToggleDiag,
   diagCount,
@@ -92,6 +135,39 @@ export const ChatView: React.FC<Props> = ({
     }
   };
 
+  const renderConfigDropdown = (opt: ConfigOptionItem) => {
+    if (opt.type !== 'select' || !opt.options?.length) return null;
+    const curVal = String(opt.currentValue ?? '');
+    const tip = findChoiceDescription(opt.options, curVal) || opt.description || opt.name;
+    return (
+      <label key={opt.id} className="ctrl-pill" title={tip}>
+        <span className="ctrl-pill-label">{getConfigLabel(opt)}</span>
+        <select
+          className="ctrl-pill-select"
+          value={curVal}
+          disabled={streaming || configBusyId === opt.id}
+          onChange={(e) => onSetConfigOption(opt.id, e.target.value, opt.source)}
+        >
+          {opt.options.map((entry, idx) =>
+            isOptionGroup(entry) ? (
+              <optgroup key={entry.group || idx} label={entry.name}>
+                {entry.options.map((o: ConfigSelectChoice) => (
+                  <option key={o.value} value={o.value} title={o.description || undefined}>
+                    {o.name}
+                  </option>
+                ))}
+              </optgroup>
+            ) : (
+              <option key={entry.value} value={entry.value} title={entry.description || undefined}>
+                {entry.name}
+              </option>
+            ),
+          )}
+        </select>
+      </label>
+    );
+  };
+
   return (
     <>
       <div className="chat-subbar">
@@ -101,26 +177,6 @@ export const ChatView: React.FC<Props> = ({
             <span className="badge mono" title={cwd}>
               📁 {cwd}
             </span>
-          )}
-          {configOptions.map((opt) =>
-            opt.type === 'select' && opt.options?.length ? (
-              <label key={opt.id} style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12 }}>
-                <span style={{ color: 'var(--muted)' }}>{opt.name}:</span>
-                <select
-                  className="select"
-                  style={{ padding: '3px 7px', fontSize: 12 }}
-                  value={String(opt.currentValue)}
-                  disabled={streaming}
-                  onChange={(e) => onSetConfigOption(opt.id, e.target.value)}
-                >
-                  {opt.options.map((o) => (
-                    <option key={o.value} value={o.value}>
-                      {o.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            ) : null,
           )}
         </div>
 
@@ -151,8 +207,8 @@ export const ChatView: React.FC<Props> = ({
               ACP Bridge & Direct-API Server 已就绪
             </div>
             <div>
-              在左侧选择任意已登录的外部 ACP CLI（Gemini / Devin / Codex / Cursor / DSH / OpenCode）
-              或内置直连 API Provider，输入提示词即可开始对话。
+              在左侧选择已登录的外部 ACP CLI（Antigravity `agy` / Codex / DSH / Gemini / Devin / Cursor / OpenCode）
+              或内置直连 API Provider，直接在下方切换模型、Effort 与权限模式后开始对话。
             </div>
           </div>
         )}
@@ -256,6 +312,29 @@ export const ChatView: React.FC<Props> = ({
       )}
 
       <div className="composer-wrap">
+        <div className="composer-toolbar">
+          {configOptions.map(renderConfigDropdown)}
+          {connected && !sessionId && (
+            <button className="btn btn-sm" onClick={onNewSession}>
+              初始化会话以加载模型/Effort 选项
+            </button>
+          )}
+          <label
+            className="ctrl-pill"
+            title="当 Agent 发起 session/request_permission 工具权限审批时，客户端的默认处理策略"
+          >
+            <span className="ctrl-pill-label">审批</span>
+            <select
+              className="ctrl-pill-select"
+              value={permissionPolicy}
+              onChange={(e) => onChangePermissionPolicy(e.target.value as PermissionPolicy)}
+            >
+              <option value="ask">每次询问</option>
+              <option value="allow-readonly">只读自动放行</option>
+              <option value="allow-all">全部自动放行</option>
+            </select>
+          </label>
+        </div>
         <div className="composer-inner">
           <textarea
             className="textarea"

@@ -123,11 +123,27 @@ export interface SessionSummary {
   updatedAt?: string;
 }
 
+export interface ConfigSelectChoice {
+  value: string;
+  name: string;
+  description?: string | null;
+}
+
+export interface ConfigSelectGroup {
+  group: string;
+  name: string;
+  options: ConfigSelectChoice[];
+}
+
+export type ConfigSelectOptionEntry = ConfigSelectChoice | ConfigSelectGroup;
+
 export interface ConfigOptionItem {
   id: string;
   name: string;
+  description?: string | null;
   category?: string | null;
   type: 'select' | 'boolean';
   currentValue: string | boolean;
-  options?: Array<{ value: string; name: string; description?: string | null }>;
+  options?: ConfigSelectOptionEntry[];
+  source?: 'configOption' | 'legacyModel' | 'legacyMode';
 }
