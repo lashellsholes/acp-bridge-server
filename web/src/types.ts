@@ -1,0 +1,133 @@
+export interface ProviderStatusInfo {
+  running: boolean;
+  pid?: number | null;
+  startedAt?: string | null;
+  lastError?: string | null;
+  detectedBinary?: string | null;
+  available: boolean;
+  sseSubscribers: number;
+  lastSeq: number;
+}
+
+export interface StdioProvider {
+  id: string;
+  kind: 'stdio';
+  name: string;
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  defaultCwd: string;
+  enabled: boolean;
+  notes?: string;
+  status: ProviderStatusInfo;
+}
+
+export interface DirectApiProvider {
+  id: string;
+  kind: 'direct-api';
+  name: string;
+  apiFormat: 'openai-compatible' | 'anthropic' | 'gemini';
+  baseUrl: string;
+  apiKeyMasked: string;
+  hasApiKey: boolean;
+  hasApiKeyEnv: boolean;
+  apiKeyEnv: string;
+  models: string[];
+  defaultModel: string;
+  systemPrompt: string;
+  toolsMode: 'chat-only' | 'coding-agent';
+  temperature?: number;
+  maxTokens?: number;
+  defaultCwd: string;
+  enabled: boolean;
+  notes?: string;
+  status: ProviderStatusInfo;
+}
+
+export type PublicProvider = StdioProvider | DirectApiProvider;
+
+export interface PresetTemplate {
+  id: string;
+  kind: 'stdio' | 'direct-api';
+  name: string;
+  description: string;
+  config: Record<string, any>;
+}
+
+export type PermissionPolicy = 'ask' | 'allow-readonly' | 'allow-all';
+
+export interface AppSettings {
+  allowedCwds: string[];
+  favoriteCwds: string[];
+  defaultProviderId: string;
+  permissionPolicy: PermissionPolicy;
+  mcpPresets: Array<Record<string, any>>;
+}
+
+export interface ProbeResult {
+  ok: boolean;
+  elapsedMs: number;
+  kind: 'stdio' | 'direct-api';
+  detectedBinary?: string | null;
+  initializeResult?: any;
+  error?: string;
+  stderr: string[];
+}
+
+export interface DiagEvent {
+  stream: 'stderr' | 'lifecycle';
+  text: string;
+  ts: number;
+}
+
+export interface ToolCallItem {
+  toolCallId: string;
+  title: string;
+  kind?: string;
+  status: string;
+  rawInput?: unknown;
+  outputText?: string;
+}
+
+export interface ChatTurnItem {
+  id: string;
+  role: 'user' | 'assistant' | 'system';
+  text: string;
+  thought?: string;
+  toolCalls?: ToolCallItem[];
+  stopReason?: string;
+  ts: number;
+}
+
+export interface PendingPermission {
+  id: string;
+  sessionId: string;
+  toolCall: {
+    toolCallId: string;
+    title?: string | null;
+    kind?: string | null;
+    rawInput?: unknown;
+  };
+  options: Array<{
+    optionId: string;
+    name: string;
+    kind?: string;
+  }>;
+  resolve: (optionId: string | null) => void;
+}
+
+export interface SessionSummary {
+  sessionId: string;
+  cwd: string;
+  title: string;
+  updatedAt?: string;
+}
+
+export interface ConfigOptionItem {
+  id: string;
+  name: string;
+  category?: string | null;
+  type: 'select' | 'boolean';
+  currentValue: string | boolean;
+  options?: Array<{ value: string; name: string; description?: string | null }>;
+}

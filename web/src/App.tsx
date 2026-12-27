@@ -1,0 +1,759 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Plus, RefreshCw, Server, Settings, Trash2 } from 'lucide-react';
+import { HttpAcpClient, tryAutoApprovePermission } from './acp-client';
+import { api, getSavedToken, saveToken } from './api';
+import { ChatView } from './components/ChatView';
+import { DiagnosticsDrawer } from './components/DiagnosticsDrawer';
+import { SettingsModal } from './components/SettingsModal';
+import {
+  AppSettings,
+  ChatTurnItem,
+  ConfigOptionItem,
+  DiagEvent,
+  PendingPermission,
+  PresetTemplate,
+  PublicProvider,
+  SessionSummary,
+  ToolCallItem,
+} from './types';
+
+function historyStorageKey(providerId: string, sessionId: string) {
+  return `acp_history:${providerId}:${sessionId}`;
+}
+
+function loadLocalHistory(providerId: string, sessionId: string): ChatTurnItem[] {
+  try {
+    const raw = localStorage.getItem(historyStorageKey(providerId, sessionId));
+    return raw ? (JSON.parse(raw) as ChatTurnItem[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveLocalHistory(providerId: string, sessionId: string, msgs: ChatTurnItem[]) {
+  try {
+    localStorage.setItem(historyStorageKey(providerId, sessionId), JSON.stringify(msgs.slice(-80)));
+  } catch {
+    // quota exceeded
+  }
+}
+
+export function App() {
+  const [serverPort, setServerPort] = useState<number>(8787);
+  const [serverRuntime, setServerRuntime] = useState<{ cliPath: string; nodePath: string }>({
+    cliPath: '/path/to/acp-bridge-server/server/dist/cli.js',
+    nodePath: '/usr/bin/node',
+  });
+  const [authed, setAuthed] = useState<boolean>(false);
+  const [tokenDraft, setTokenDraft] = useState<string>(() => getSavedToken());
+  const [authError, setAuthError] = useState<string>('');
+
+  const [providers, setProviders] = useState<PublicProvider[]>([]);
+  const [presets, setPresets] = useState<PresetTemplate[]>([]);
+  const [settings, setSettings] = useState<AppSettings>({
+    allowedCwds: [],
+    favoriteCwds: [],
+    defaultProviderId: '',
+    permissionPolicy: 'ask',
+    mcpPresets: [],
+  });
+  const settingsRef = useRef<AppSettings>(settings);
+  settingsRef.current = settings;
+
+  const [activeProviderId, setActiveProviderId] = useState<string>('');
+  const [connState, setConnState] = useState<'disconnected' | 'connecting' | 'connected' | 'reconnecting'>('disconnected');
+  const [connDetail, setConnDetail] = useState<string>('');
+  const [agentTitle, setAgentTitle] = useState<string>('');
+
+  const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [cwdInput, setCwdInput] = useState<string>('');
+  const [configOptions, setConfigOptions] = useState<ConfigOptionItem[]>([]);
+  const [usage, setUsage] = useState<{ used: number; size: number } | null>(null);
+
+  const [messages, setMessages] = useState<ChatTurnItem[]>([]);
+  const [streaming, setStreaming] = useState<boolean>(false);
+  const [promptText, setPromptText] = useState<string>('');
+  const [pendingPerm, setPendingPerm] = useState<PendingPermission | null>(null);
+
+  const [diagOpen, setDiagOpen] = useState<boolean>(false);
+  const [diagEvents, setDiagEvents] = useState<DiagEvent[]>([]);
+  const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
+
+  const clientRef = useRef<HttpAcpClient | null>(null);
+  const activeSessionRef = useRef<string | null>(null);
+  activeSessionRef.current = activeSessionId;
+  const activeProviderRef = useRef<string>('');
+  activeProviderRef.current = activeProviderId;
+
+  // Persist messages locally whenever updated
+  useEffect(() => {
+    if (activeProviderId && activeSessionId && messages.length > 0) {
+      saveLocalHistory(activeProviderId, activeSessionId, messages);
+    }
+  }, [activeProviderId, activeSessionId, messages]);
+
+  const loadMetadata = useCallback(async () => {
+    const [provRes, preRes, setRes] = await Promise.all([
+      api.getProviders(),
+      api.getPresets(),
+      api.getSettings(),
+    ]);
+    setProviders(provRes.providers);
+    setPresets(preRes.presets);
+    setSettings(setRes.settings);
+    if (setRes.runtime) setServerRuntime(setRes.runtime);
+    if (!cwdInput && setRes.settings.favoriteCwds?.length) {
+      setCwdInput(setRes.settings.favoriteCwds[0]);
+    }
+    return { providers: provRes.providers, defaultId: provRes.defaultProviderId, settings: setRes.settings };
+  }, [cwdInput]);
+
+  // Initial health & token check
+  useEffect(() => {
+    (async () => {
+      try {
+        const h = await api.health();
+        setServerPort(h.port || 8787);
+      } catch {
+        // ignore
+      }
+      const saved = getSavedToken();
+      if (!saved) return;
+      try {
+        await api.verifyToken(saved);
+        setAuthed(true);
+        const meta = await loadMetadata();
+        const enabled = meta.providers.filter((p) => p.enabled);
+        const preferred =
+          enabled.find((p) => p.id === meta.defaultId && p.status.available) ||
+          enabled.find((p) => p.status.available) ||
+          enabled[0];
+        if (preferred) {
+          setActiveProviderId(preferred.id);
+          if (preferred.defaultCwd) setCwdInput(preferred.defaultCwd);
+        }
+      } catch {
+        setAuthed(false);
+      }
+    })();
+  }, []);
+
+  const handleUnlock = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError('');
+    try {
+      await api.verifyToken(tokenDraft.trim());
+      saveToken(tokenDraft.trim());
+      setAuthed(true);
+      const meta = await loadMetadata();
+      const enabled = meta.providers.filter((p) => p.enabled);
+      const preferred =
+        enabled.find((p) => p.id === meta.defaultId && p.status.available) ||
+        enabled.find((p) => p.status.available) ||
+        enabled[0];
+      if (preferred) {
+        setActiveProviderId(preferred.id);
+        if (preferred.defaultCwd) setCwdInput(preferred.defaultCwd);
+      }
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Token 校验失败');
+    }
+  };
+
+  const handleSessionUpdate = useCallback((notification: any) => {
+    const upd = notification?.update;
+    if (!upd) return;
+    const kind = upd.sessionUpdate;
+
+    if (kind === 'config_option_update' && Array.isArray(upd.configOptions)) {
+      setConfigOptions(upd.configOptions);
+      return;
+    }
+    if (kind === 'usage_update') {
+      setUsage({ used: Number(upd.used || 0), size: Number(upd.size || 0) });
+      return;
+    }
+    if (kind === 'session_info_update' && upd.title) {
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.sessionId === notification.sessionId
+            ? { ...s, title: upd.title, updatedAt: upd.updatedAt || s.updatedAt }
+            : s,
+        ),
+      );
+      return;
+    }
+
+    if (kind === 'user_message_chunk') {
+      const txt = upd.content?.type === 'text' ? upd.content.text : '';
+      if (!txt) return;
+      setMessages((prev) => [
+        ...prev,
+        { id: `u_${Date.now()}_${Math.random()}`, role: 'user', text: txt, ts: Date.now() },
+      ]);
+      return;
+    }
+
+    setMessages((prev) => {
+      const next = [...prev];
+      let last = next[next.length - 1];
+      if (!last || last.role !== 'assistant') {
+        last = {
+          id: `a_${Date.now()}_${Math.random()}`,
+          role: 'assistant',
+          text: '',
+          thought: '',
+          toolCalls: [],
+          ts: Date.now(),
+        };
+        next.push(last);
+      } else {
+        last = { ...last, toolCalls: [...(last.toolCalls || [])] };
+        next[next.length - 1] = last;
+      }
+
+      if (kind === 'agent_message_chunk' && upd.content?.type === 'text') {
+        last.text += upd.content.text;
+      } else if (kind === 'agent_thought_chunk' && upd.content?.type === 'text') {
+        last.thought = (last.thought || '') + upd.content.text;
+      } else if (kind === 'tool_call') {
+        const tc: ToolCallItem = {
+          toolCallId: upd.toolCallId,
+          title: upd.title || upd.name || upd.toolCallId,
+          kind: upd.kind,
+          status: upd.status || 'in_progress',
+          rawInput: upd.rawInput,
+        };
+        const idx = last.toolCalls!.findIndex((x) => x.toolCallId === tc.toolCallId);
+        if (idx >= 0) last.toolCalls![idx] = { ...last.toolCalls![idx], ...tc };
+        else last.toolCalls!.push(tc);
+      } else if (kind === 'tool_call_update') {
+        const idx = last.toolCalls!.findIndex((x) => x.toolCallId === upd.toolCallId);
+        let outTxt = '';
+        if (Array.isArray(upd.content)) {
+          outTxt = upd.content
+            .map((c: any) => (c?.type === 'content' && c.content?.type === 'text' ? c.content.text : ''))
+            .filter(Boolean)
+            .join('\n');
+        } else if (upd.rawOutput) {
+          outTxt = typeof upd.rawOutput === 'string' ? upd.rawOutput : JSON.stringify(upd.rawOutput, null, 2);
+        }
+        if (idx >= 0) {
+          last.toolCalls![idx] = {
+            ...last.toolCalls![idx],
+            title: upd.title ?? last.toolCalls![idx].title,
+            status: upd.status ?? last.toolCalls![idx].status,
+            outputText: outTxt || last.toolCalls![idx].outputText,
+          };
+        } else {
+          last.toolCalls!.push({
+            toolCallId: upd.toolCallId,
+            title: upd.title || upd.toolCallId,
+            status: upd.status || 'in_progress',
+            outputText: outTxt,
+          });
+        }
+      }
+      return next;
+    });
+  }, []);
+
+  const connectProvider = useCallback(
+    async (providerId: string) => {
+      clientRef.current?.disconnect();
+      clientRef.current = null;
+      setActiveProviderId(providerId);
+      setActiveSessionId(null);
+      setSessions([]);
+      setMessages([]);
+      setConfigOptions([]);
+      setUsage(null);
+      setPendingPerm(null);
+      setAgentTitle('');
+      setDiagEvents([]);
+      setConnDetail('');
+
+      const prov = providers.find((p) => p.id === providerId);
+      if (prov?.defaultCwd) setCwdInput(prov.defaultCwd);
+
+      const client = new HttpAcpClient(providerId, getSavedToken(), {
+        onSessionUpdate: handleSessionUpdate,
+        onRequestPermission: async (params) => {
+          const auto = tryAutoApprovePermission(params, settingsRef.current.permissionPolicy);
+          if (auto) return auto;
+          return await new Promise((resolve) => {
+            setPendingPerm({
+              id: `perm_${Date.now()}`,
+              sessionId: params.sessionId,
+              toolCall: {
+                toolCallId: params.toolCall.toolCallId,
+                title: params.toolCall.title,
+                kind: params.toolCall.kind,
+                rawInput: params.toolCall.rawInput,
+              },
+              options: params.options.map((o) => ({
+                optionId: o.optionId,
+                name: o.name,
+                kind: o.kind,
+              })),
+              resolve: (chosenOptionId) => {
+                setPendingPerm(null);
+                if (!chosenOptionId) {
+                  resolve({ outcome: { outcome: 'cancelled' } });
+                } else {
+                  resolve({ outcome: { outcome: 'selected', optionId: chosenOptionId } });
+                }
+              },
+            });
+          });
+        },
+        onDiag: (ev) => {
+          setDiagEvents((prev) => [...prev.slice(-199), ev]);
+        },
+        onConnectionState: (st, detail) => {
+          setConnState(st);
+          setConnDetail(detail || '');
+        },
+      });
+      clientRef.current = client;
+
+      try {
+        const initRes = await client.connect();
+        setAgentTitle(
+          `${initRes.agentInfo?.title || initRes.agentInfo?.name || providerId}${
+            initRes.agentInfo?.version ? ` v${initRes.agentInfo.version}` : ''
+          }`,
+        );
+        await loadMetadata();
+
+        // Try fetching persisted sessions if advertised by agent
+        if ((initRes.agentCapabilities as any)?.sessionCapabilities?.list) {
+          try {
+            const listRes = await client.conn!.listSessions({});
+            setSessions(
+              (listRes.sessions || []).map((s) => ({
+                sessionId: s.sessionId,
+                cwd: s.cwd,
+                title: s.title || s.sessionId.slice(0, 12),
+                updatedAt: s.updatedAt || undefined,
+              })),
+            );
+          } catch {
+            // optional
+          }
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setConnState('disconnected');
+        setConnDetail(msg);
+        setDiagEvents((prev) => [...prev, { stream: 'lifecycle', text: `Connect failed: ${msg}`, ts: Date.now() }]);
+      }
+    },
+    [providers, handleSessionUpdate, loadMetadata],
+  );
+
+  // Auto-connect when activeProviderId changes for the first time after auth
+  useEffect(() => {
+    if (authed && activeProviderId && !clientRef.current) {
+      void connectProvider(activeProviderId);
+    }
+  }, [authed, activeProviderId, connectProvider]);
+
+  const handleNewSession = async (): Promise<string | null> => {
+    const client = clientRef.current;
+    if (!client?.conn) return null;
+    const targetCwd =
+      cwdInput.trim() ||
+      providers.find((p) => p.id === activeProviderId)?.defaultCwd ||
+      settings.favoriteCwds?.[0] ||
+      settings.allowedCwds?.[0] ||
+      '/';
+    try {
+      const res = await client.conn.newSession({ cwd: targetCwd, mcpServers: [] });
+      setActiveSessionId(res.sessionId);
+      setMessages([]);
+      setUsage(null);
+      if (Array.isArray(res.configOptions)) {
+        setConfigOptions(res.configOptions as ConfigOptionItem[]);
+      }
+      setSessions((prev) => [
+        { sessionId: res.sessionId, cwd: targetCwd, title: '新对话', updatedAt: new Date().toISOString() },
+        ...prev.filter((s) => s.sessionId !== res.sessionId),
+      ]);
+      return res.sessionId;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setMessages((prev) => [
+        ...prev,
+        { id: `err_${Date.now()}`, role: 'system', text: `创建会话失败：${msg}`, ts: Date.now() },
+      ]);
+      return null;
+    }
+  };
+
+  const handleSelectSession = async (s: SessionSummary) => {
+    const client = clientRef.current;
+    if (!client?.conn || streaming) return;
+    const caps = (client.initResult?.agentCapabilities || {}) as any;
+    setActiveSessionId(s.sessionId);
+    setCwdInput(s.cwd);
+    setUsage(null);
+
+    try {
+      if (caps.loadSession) {
+        setMessages([]);
+        const res = await client.conn.loadSession({ sessionId: s.sessionId, cwd: s.cwd, mcpServers: [] });
+        if (res && Array.isArray((res as any).configOptions)) {
+          setConfigOptions((res as any).configOptions);
+        }
+      } else if (caps.sessionCapabilities?.resume) {
+        const res = await client.conn.resumeSession({ sessionId: s.sessionId, cwd: s.cwd, mcpServers: [] });
+        if (res && Array.isArray((res as any).configOptions)) {
+          setConfigOptions((res as any).configOptions);
+        }
+        setMessages(loadLocalHistory(activeProviderId, s.sessionId));
+      } else {
+        setMessages(loadLocalHistory(activeProviderId, s.sessionId));
+      }
+    } catch (err) {
+      setMessages([
+        ...loadLocalHistory(activeProviderId, s.sessionId),
+        {
+          id: `sys_${Date.now()}`,
+          role: 'system',
+          text: `恢复会话提示：${err instanceof Error ? err.message : String(err)}`,
+          ts: Date.now(),
+        },
+      ]);
+    }
+  };
+
+  const handleCloseSession = async (e: React.MouseEvent, sessionId: string) => {
+    e.stopPropagation();
+    const client = clientRef.current;
+    try {
+      if ((client?.initResult?.agentCapabilities as any)?.sessionCapabilities?.close) {
+        await client?.conn?.closeSession({ sessionId });
+      }
+    } catch {
+      // ignore
+    }
+    setSessions((prev) => prev.filter((s) => s.sessionId !== sessionId));
+    if (activeSessionId === sessionId) {
+      setActiveSessionId(null);
+      setMessages([]);
+    }
+  };
+
+  const handleSend = async () => {
+    const client = clientRef.current;
+    const text = promptText.trim();
+    if (!client?.conn || !text || streaming) return;
+
+    let sid = activeSessionId;
+    if (!sid) {
+      sid = await handleNewSession();
+      if (!sid) return;
+    }
+
+    setPromptText('');
+    setStreaming(true);
+    setMessages((prev) => [
+      ...prev,
+      { id: `u_${Date.now()}`, role: 'user', text, ts: Date.now() },
+    ]);
+
+    try {
+      const res = await client.conn.prompt({
+        sessionId: sid,
+        prompt: [{ type: 'text', text }],
+      });
+      setMessages((prev) => {
+        if (!prev.length) return prev;
+        const copy = [...prev];
+        const last = copy[copy.length - 1];
+        if (last.role === 'assistant') {
+          copy[copy.length - 1] = { ...last, stopReason: res.stopReason };
+        }
+        return copy;
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setMessages((prev) => [
+        ...prev,
+        { id: `err_${Date.now()}`, role: 'system', text: `执行出错：${msg}`, ts: Date.now() },
+      ]);
+    } finally {
+      setStreaming(false);
+    }
+  };
+
+  const handleCancel = async () => {
+    const client = clientRef.current;
+    if (client?.conn && activeSessionId) {
+      try {
+        await client.conn.cancel({ sessionId: activeSessionId });
+      } catch {
+        // ignore
+      }
+    }
+    if (pendingPerm) pendingPerm.resolve(null);
+  };
+
+  const handleSetConfigOption = async (configId: string, value: string) => {
+    const client = clientRef.current;
+    if (!client?.conn || !activeSessionId) return;
+    try {
+      const res = await client.conn.setSessionConfigOption({
+        sessionId: activeSessionId,
+        configId,
+        value,
+      });
+      if (Array.isArray(res.configOptions)) {
+        setConfigOptions(res.configOptions as ConfigOptionItem[]);
+      }
+    } catch (err) {
+      setDiagEvents((prev) => [
+        ...prev,
+        {
+          stream: 'lifecycle',
+          text: `切换配置失败: ${err instanceof Error ? err.message : String(err)}`,
+          ts: Date.now(),
+        },
+      ]);
+    }
+  };
+
+  if (!authed) {
+    return (
+      <div className="token-gate">
+        <form className="token-box" onSubmit={handleUnlock}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10 }}>
+            <Server size={20} color="#60a5fa" />
+            <h2 style={{ margin: 0, fontSize: 18 }}>acp-bridge-server</h2>
+          </div>
+          <p style={{ color: 'var(--muted)', fontSize: 13, lineHeight: 1.6, marginTop: 0 }}>
+            请输入 VPS 端生成的 Bearer Token 解锁连接（位于 VPS 的{' '}
+            <code className="inline-code">~/.config/acp-bridge-server/token</code> 或服务端启动日志中）。
+          </p>
+          {authError && (
+            <div style={{ color: '#fca5a5', fontSize: 12.5, marginBottom: 10 }}>{authError}</div>
+          )}
+          <div className="field" style={{ marginBottom: 14 }}>
+            <label>Bearer Token</label>
+            <input
+              className="input mono"
+              type="password"
+              autoFocus
+              placeholder="acp_..."
+              value={tokenDraft}
+              onChange={(e) => setTokenDraft(e.target.value)}
+            />
+          </div>
+          <button className="btn btn-primary" style={{ width: '100%', padding: '9px 12px' }} type="submit">
+            连接 127.0.0.1:{serverPort}
+          </button>
+        </form>
+      </div>
+    );
+  }
+
+  const enabledProviders = providers.filter((p) => p.enabled);
+
+  return (
+    <div className="app-shell">
+      <header className="topbar">
+        <div className="topbar-left">
+          <div className="brand">
+            <Server size={16} color="#60a5fa" />
+            <span>acp-bridge-server</span>
+          </div>
+          <span
+            className={`badge ${
+              connState === 'connected' ? 'ok' : connState === 'disconnected' ? 'err' : 'warn'
+            }`}
+            title={connDetail}
+          >
+            <span
+              className={`dot ${
+                connState === 'connected' ? 'ok' : connState === 'disconnected' ? 'err' : 'warn'
+              }`}
+            />
+            {connState === 'connected'
+              ? `已连接 · ${agentTitle || activeProviderId}`
+              : connState === 'connecting'
+                ? '连接中...'
+                : connState === 'reconnecting'
+                  ? `重连中 ${connDetail}`
+                  : connDetail || '未连接'}
+          </span>
+        </div>
+
+        <div className="topbar-right">
+          {activeProviderId && (
+            <button
+              className="btn btn-sm"
+              onClick={() => void connectProvider(activeProviderId)}
+              title="重新连接当前 Provider"
+            >
+              <RefreshCw size={12} /> 重连
+            </button>
+          )}
+          <button className="btn btn-sm btn-primary" onClick={() => setSettingsOpen(true)}>
+            <Settings size={13} /> 设置 / Providers
+          </button>
+        </div>
+      </header>
+
+      <div className="main-layout">
+        <aside className="sidebar">
+          <div className="sidebar-section">
+            <div className="sidebar-label">
+              <span>ACP Providers</span>
+              <button
+                className="btn btn-sm"
+                style={{ padding: '2px 6px', fontSize: 11 }}
+                onClick={() => setSettingsOpen(true)}
+              >
+                + 管理
+              </button>
+            </div>
+            <div className="provider-list" style={{ maxHeight: 240 }}>
+              {enabledProviders.map((p) => (
+                <button
+                  key={p.id}
+                  className={`nav-item ${p.id === activeProviderId ? 'active' : ''}`}
+                  onClick={() => void connectProvider(p.id)}
+                >
+                  <div className="nav-item-main">
+                    <div className="nav-item-title">{p.name}</div>
+                    <div className="nav-item-sub">
+                      {p.kind === 'direct-api' ? `API · ${p.defaultModel}` : p.command}
+                    </div>
+                  </div>
+                  <span
+                    className={`dot ${p.status.running ? 'ok' : p.status.available ? 'warn' : 'err'}`}
+                    title={
+                      p.status.running
+                        ? '运行中'
+                        : p.status.available
+                          ? '已就绪'
+                          : '未检测到命令或未配置 Key'
+                    }
+                  />
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="sidebar-section">
+            <div className="sidebar-label">
+              <span>工作区 (cwd)</span>
+            </div>
+            <input
+              className="input mono"
+              style={{ width: '100%', fontSize: 11.5 }}
+              list="fav-cwds"
+              value={cwdInput}
+              onChange={(e) => setCwdInput(e.target.value)}
+              placeholder="/home/yser/Projects"
+            />
+            <datalist id="fav-cwds">
+              {(settings.favoriteCwds || []).map((c) => (
+                <option key={c} value={c} />
+              ))}
+            </datalist>
+            <button
+              className="btn btn-primary btn-sm"
+              style={{ width: '100%', marginTop: 8 }}
+              disabled={connState !== 'connected' || streaming}
+              onClick={() => void handleNewSession()}
+            >
+              <Plus size={13} /> 新建会话
+            </button>
+          </div>
+
+          <div className="session-panel">
+            <div className="sidebar-label">
+              <span>会话列表 ({sessions.length})</span>
+            </div>
+            <div className="session-list">
+              {sessions.length === 0 ? (
+                <div style={{ fontSize: 12, color: 'var(--muted)', padding: '6px 4px' }}>
+                  暂无会话，发送消息将自动新建。
+                </div>
+              ) : (
+                sessions.map((s) => (
+                  <div
+                    key={s.sessionId}
+                    className={`nav-item ${s.sessionId === activeSessionId ? 'active' : ''}`}
+                    style={{ cursor: 'pointer' }}
+                    onClick={() => void handleSelectSession(s)}
+                  >
+                    <div className="nav-item-main">
+                      <div className="nav-item-title">{s.title || s.sessionId.slice(0, 12)}</div>
+                      <div className="nav-item-sub mono">{s.cwd}</div>
+                    </div>
+                    <button
+                      className="btn btn-sm"
+                      style={{ padding: '2px 5px', border: 'none', background: 'transparent' }}
+                      title="关闭会话"
+                      onClick={(e) => void handleCloseSession(e, s.sessionId)}
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </aside>
+
+        <main className="content-col">
+          <ChatView
+            messages={messages}
+            streaming={streaming}
+            connected={connState === 'connected'}
+            sessionId={activeSessionId}
+            cwd={cwdInput}
+            configOptions={configOptions}
+            usage={usage}
+            pendingPermission={pendingPerm}
+            promptText={promptText}
+            onPromptTextChange={setPromptText}
+            onSend={() => void handleSend()}
+            onCancel={() => void handleCancel()}
+            onSetConfigOption={(id, v) => void handleSetConfigOption(id, v)}
+            onResolvePermission={(optId) => pendingPerm?.resolve(optId)}
+            onToggleDiag={() => setDiagOpen((o) => !o)}
+            diagCount={diagEvents.length}
+          />
+          <DiagnosticsDrawer
+            open={diagOpen}
+            events={diagEvents}
+            onClear={() => setDiagEvents([])}
+            onClose={() => setDiagOpen(false)}
+          />
+        </main>
+      </div>
+
+      <SettingsModal
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        providers={providers}
+        presets={presets}
+        settings={settings}
+        port={serverPort}
+        serverRuntime={serverRuntime}
+        onRefresh={async () => {
+          await loadMetadata();
+        }}
+        onTokenChanged={(newTok) => {
+          setTokenDraft(newTok);
+          if (activeProviderId) void connectProvider(activeProviderId);
+        }}
+      />
+    </div>
+  );
+}

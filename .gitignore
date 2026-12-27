@@ -5,6 +5,7 @@ dist-ssr/
 .env.local
 .env.*.local
 *.log
+.server.pid
 .DS_Store
 .turbo/
 .vite/
