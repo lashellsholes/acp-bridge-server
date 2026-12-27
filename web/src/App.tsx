@@ -6,6 +6,8 @@ import {
   Eye,
   EyeOff,
   FolderOpen,
+  Maximize2,
+  Minimize2,
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
@@ -107,9 +109,35 @@ function loadSavedTheme(): 'light' | 'dark' {
   return 'light';
 }
 
+function loadSavedSidebarWidth(): number {
+  try {
+    const n = Number(localStorage.getItem('acp_sidebar_width'));
+    if (Number.isFinite(n) && n >= 200 && n <= 480) return n;
+  } catch {
+    // ignore
+  }
+  return 264;
+}
+
+function loadSavedChatWidth(): number | 'full' | null {
+  try {
+    const raw = localStorage.getItem('acp_chat_width');
+    if (!raw) return null;
+    if (raw === 'full') return 'full';
+    const n = Number(raw);
+    if (Number.isFinite(n) && n >= 540 && n <= 2400) return n;
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
 export function App() {
   const [theme, setTheme] = useState<'light' | 'dark'>(loadSavedTheme);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(false);
+  const [sidebarWidth, setSidebarWidth] = useState<number>(loadSavedSidebarWidth);
+  const [draggingSidebar, setDraggingSidebar] = useState<boolean>(false);
+  const [chatWidth, setChatWidth] = useState<number | 'full' | null>(loadSavedChatWidth);
 
   const [serverPort, setServerPort] = useState<number>(8787);
   const [serverRuntime, setServerRuntime] = useState<{ cliPath: string; nodePath: string }>({
@@ -173,6 +201,47 @@ export function App() {
   }, [theme]);
 
   const toggleTheme = () => setTheme((t) => (t === 'light' ? 'dark' : 'light'));
+
+  const updateChatWidth = useCallback((next: number | 'full' | null) => {
+    setChatWidth(next);
+    try {
+      if (next === null) localStorage.removeItem('acp_chat_width');
+      else localStorage.setItem('acp_chat_width', String(next));
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const handleStartSidebarResize = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (sidebarCollapsed) return;
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = sidebarWidth;
+    setDraggingSidebar(true);
+    document.body.style.userSelect = 'none';
+    document.body.style.cursor = 'col-resize';
+
+    const onMove = (ev: PointerEvent) => {
+      const next = Math.max(200, Math.min(480, Math.round(startW + (ev.clientX - startX))));
+      setSidebarWidth(next);
+    };
+    const onUp = (ev: PointerEvent) => {
+      const finalW = Math.max(200, Math.min(480, Math.round(startW + (ev.clientX - startX))));
+      setSidebarWidth(finalW);
+      setDraggingSidebar(false);
+      document.body.style.userSelect = '';
+      document.body.style.cursor = '';
+      try {
+        localStorage.setItem('acp_sidebar_width', String(finalW));
+      } catch {
+        // ignore
+      }
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
 
   // Persist messages locally whenever updated
   useEffect(() => {
@@ -958,7 +1027,10 @@ export function App() {
   return (
     <div className="app-frame">
       {/* Left Sidebar (dsh collapsible AppFrame rail) */}
-      <aside className={`sidebar ${sidebarCollapsed ? 'collapsed' : ''}`}>
+      <aside
+        className={`sidebar ${sidebarCollapsed ? 'collapsed' : ''} ${draggingSidebar ? 'dragging' : ''}`}
+        style={sidebarCollapsed ? undefined : { width: sidebarWidth }}
+      >
         {sidebarCollapsed ? (
           <>
             <div className="sidebar-top">
@@ -1244,6 +1316,25 @@ export function App() {
         )}
       </aside>
 
+      {!sidebarCollapsed && (
+        <div className="sidebar-resizer">
+          <div
+            className="sidebar-resizer-hit"
+            data-dragging={draggingSidebar ? 'true' : undefined}
+            title="拖动调整侧边栏宽度（双击恢复默认）"
+            onPointerDown={handleStartSidebarResize}
+            onDoubleClick={() => {
+              setSidebarWidth(264);
+              try {
+                localStorage.removeItem('acp_sidebar_width');
+              } catch {
+                // ignore
+              }
+            }}
+          />
+        </div>
+      )}
+
       {/* Center Conversation Column (dsh ConversationRoot) */}
       <main className="center-col">
         <header className={`conv-header ${isHero ? 'hero-header' : ''}`}>
@@ -1301,6 +1392,14 @@ export function App() {
             )}
             <button
               className="header-util-btn"
+              onClick={() => updateChatWidth(chatWidth === 'full' ? null : 'full')}
+              title={chatWidth === 'full' ? '切换为标准居中宽度（也可拖动左右边缘自由调节）' : '展开为全宽模式（也可拖动左右边缘自由调节）'}
+            >
+              {chatWidth === 'full' ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+              <span>{chatWidth === 'full' ? '标准宽度' : '全宽'}</span>
+            </button>
+            <button
+              className="header-util-btn"
               onClick={() => setDiagOpen((o) => !o)}
               title="查看诊断日志"
             >
@@ -1324,6 +1423,8 @@ export function App() {
           sessionId={activeSessionId}
           cwd={cwdInput}
           onCwdChange={setCwdInput}
+          chatWidth={chatWidth}
+          onChatWidthChange={updateChatWidth}
           configOptions={configOptions}
           configBusyId={configBusyId}
           permissionPolicy={settings.permissionPolicy}

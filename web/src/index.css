@@ -22,8 +22,8 @@
   --dur: 200ms;
   --dur-slow: 280ms;
 
-  --chat-content-width: clamp(660px, 64vw, 820px);
-  --composer-max-width: calc(var(--chat-content-width) + 32px);
+  --chat-content-width: clamp(680px, 68vw, 960px);
+  --composer-max-width: min(calc(100% - 24px), calc(var(--chat-content-width) + 32px));
 }
 
 /* Light theme (dsh default) */
@@ -216,6 +216,46 @@ button {
   width: 56px;
   padding: 10px 10px;
   align-items: center;
+}
+
+.sidebar.dragging {
+  transition: none;
+}
+
+/* Sidebar right-edge col-resize handle (dsh AppFrame style) */
+.sidebar-resizer {
+  position: relative;
+  width: 0;
+  flex-shrink: 0;
+  z-index: 15;
+}
+
+.sidebar-resizer-hit {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -4px;
+  width: 8px;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.sidebar-resizer-hit::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 3px;
+  width: 2px;
+  background: var(--accent);
+  opacity: 0;
+  transition: opacity var(--dur-fast);
+  pointer-events: none;
+}
+
+.sidebar-resizer-hit:hover::after,
+.sidebar-resizer-hit[data-dragging]::after {
+  opacity: 0.7;
 }
 
 .sidebar-top {
@@ -792,6 +832,46 @@ button {
   overflow: hidden;
 }
 
+/* dsh-style Left & Right Conversation Width Drag Handles */
+.width-handle {
+  position: absolute;
+  top: 0;
+  bottom: 120px;
+  width: 14px;
+  z-index: 6;
+  cursor: col-resize;
+  touch-action: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.width-handle.left {
+  left: max(4px, calc(50% - var(--chat-content-width) / 2 - 26px));
+}
+
+.width-handle.right {
+  right: max(10px, calc(50% - var(--chat-content-width) / 2 - 26px));
+}
+
+.width-handle::after {
+  content: '';
+  width: 3px;
+  height: 72px;
+  border-radius: 999px;
+  background: var(--scrollbar-thumb-hover);
+  opacity: 0;
+  transition: opacity var(--dur-fast), background var(--dur-fast), height var(--dur-fast);
+  pointer-events: none;
+}
+
+.width-handle:hover::after,
+.width-handle[data-dragging]::after {
+  opacity: 1;
+  background: var(--accent);
+  height: 112px;
+}
+
 .chat-scroll {
   flex: 1;
   min-height: 0;
@@ -903,7 +983,7 @@ button {
 }
 
 .msg-user-bubble {
-  max-width: min(74%, 560px);
+  max-width: min(78%, 740px);
   padding: 10px 15px;
   border-radius: 18px;
   background: var(--bg-user-bubble);
@@ -1557,8 +1637,8 @@ details[open] > .disclosure-summary .disclosure-chevron {
 }
 
 .modal {
-  width: min(940px, 100%);
-  max-height: 88vh;
+  width: min(1080px, 94vw);
+  max-height: 90vh;
   background: var(--bg-surface);
   border-radius: var(--radius-xl);
   box-shadow: var(--shadow-panel);

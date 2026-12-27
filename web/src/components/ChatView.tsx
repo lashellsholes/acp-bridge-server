@@ -140,6 +140,8 @@ interface Props {
   sessionId: string | null;
   cwd: string;
   onCwdChange: (v: string) => void;
+  chatWidth: number | 'full' | null;
+  onChatWidthChange: (w: number | 'full' | null) => void;
   configOptions: ConfigOptionItem[];
   configBusyId: string;
   permissionPolicy: PermissionPolicy;
@@ -317,6 +319,8 @@ export const ChatView: React.FC<Props> = ({
   sessionId,
   cwd,
   onCwdChange,
+  chatWidth,
+  onChatWidthChange,
   configOptions,
   configBusyId,
   permissionPolicy,
@@ -331,13 +335,65 @@ export const ChatView: React.FC<Props> = ({
   onChangePermissionPolicy,
   onResolvePermission,
 }) => {
+  const bodyRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [showToBottom, setShowToBottom] = useState(false);
   const [copiedId, setCopiedId] = useState<string>('');
+  const [draggingSide, setDraggingSide] = useState<'left' | 'right' | null>(null);
 
   const isHero = messages.length === 0;
+
+  const startWidthDrag = (side: 'left' | 'right') => (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const containerW = bodyRef.current?.clientWidth || window.innerWidth;
+    const maxW = Math.max(560, containerW - 48);
+    const currentW =
+      chatWidth === 'full'
+        ? maxW
+        : typeof chatWidth === 'number'
+          ? Math.min(chatWidth, maxW)
+          : Math.min(960, Math.max(680, Math.round(containerW * 0.68)));
+
+    const startX = e.clientX;
+    setDraggingSide(side);
+    document.body.style.userSelect = 'none';
+    document.body.style.cursor = 'col-resize';
+
+    const computeWidth = (clientX: number) => {
+      const dx = side === 'right' ? clientX - startX : startX - clientX;
+      return Math.max(540, Math.min(maxW, Math.round(currentW + dx * 2)));
+    };
+
+    const onMove = (ev: PointerEvent) => {
+      onChatWidthChange(computeWidth(ev.clientX));
+    };
+    const onUp = (ev: PointerEvent) => {
+      const finalW = computeWidth(ev.clientX);
+      onChatWidthChange(finalW >= maxW - 12 ? 'full' : finalW);
+      setDraggingSide(null);
+      document.body.style.userSelect = '';
+      document.body.style.cursor = '';
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
+
+  const widthStyle: React.CSSProperties | undefined =
+    chatWidth === 'full'
+      ? ({
+          '--chat-content-width': 'calc(100% - 48px)',
+          '--composer-max-width': 'calc(100% - 32px)',
+        } as React.CSSProperties)
+      : typeof chatWidth === 'number'
+        ? ({
+            '--chat-content-width': `min(calc(100% - 48px), ${chatWidth}px)`,
+            '--composer-max-width': `min(calc(100% - 32px), ${chatWidth + 32}px)`,
+          } as React.CSSProperties)
+        : undefined;
 
   // Auto-grow textarea like dsh InputBar
   useEffect(() => {
@@ -548,7 +604,21 @@ export const ChatView: React.FC<Props> = ({
     ) : null;
 
   return (
-    <div className="chat-body">
+    <div ref={bodyRef} className="chat-body" style={widthStyle}>
+      <div
+        className="width-handle left"
+        data-dragging={draggingSide === 'left' ? 'true' : undefined}
+        title="拖动调整对话区域宽度（双击恢复自适应）"
+        onPointerDown={startWidthDrag('left')}
+        onDoubleClick={() => onChatWidthChange(null)}
+      />
+      <div
+        className="width-handle right"
+        data-dragging={draggingSide === 'right' ? 'true' : undefined}
+        title="拖动调整对话区域宽度（双击恢复自适应）"
+        onPointerDown={startWidthDrag('right')}
+        onDoubleClick={() => onChatWidthChange(null)}
+      />
       <div
         ref={scrollRef}
         className={`chat-scroll ${isHero ? 'hero-mode' : ''}`}
