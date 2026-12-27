@@ -455,10 +455,9 @@ export const SettingsModal: React.FC<Props> = ({
               style={{
                 marginBottom: 12,
                 padding: '8px 12px',
-                borderRadius: 8,
-                background: 'rgba(239,68,68,0.12)',
-                border: '1px solid rgba(239,68,68,0.4)',
-                color: '#fca5a5',
+                borderRadius: 10,
+                background: 'var(--err-soft)',
+                color: 'var(--err-text)',
                 fontSize: 12.5,
               }}
             >
@@ -470,10 +469,9 @@ export const SettingsModal: React.FC<Props> = ({
               style={{
                 marginBottom: 12,
                 padding: '7px 12px',
-                borderRadius: 8,
-                background: 'rgba(59,130,246,0.12)',
-                border: '1px solid rgba(59,130,246,0.35)',
-                color: '#93c5fd',
+                borderRadius: 10,
+                background: 'var(--accent-soft)',
+                color: 'var(--accent-text)',
                 fontSize: 12.5,
               }}
             >
@@ -483,7 +481,7 @@ export const SettingsModal: React.FC<Props> = ({
 
           {tab === 'providers' && !editor && (
             <>
-              <div style={{ marginBottom: 8, fontSize: 12, color: 'var(--muted)', fontWeight: 600 }}>
+              <div style={{ marginBottom: 8, fontSize: 12, color: 'var(--text-tertiary)', fontWeight: 600 }}>
                 一键套用模板新建（支持本机已登录命令行程序与内置直连接口）：
               </div>
               <div className="preset-strip">
@@ -545,13 +543,13 @@ export const SettingsModal: React.FC<Props> = ({
                         {!p.enabled && <span className="badge">已禁用</span>}
                       </div>
 
-                      <div className="mono" style={{ fontSize: 11.5, color: 'var(--muted)', marginTop: 5 }}>
+                      <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-tertiary)', marginTop: 5 }}>
                         {p.kind === 'stdio'
                           ? `${p.command} ${(p.args || []).join(' ')}`
                           : `${p.baseUrl} · 默认模型：${p.defaultModel} · 工具模式：${p.toolsMode === 'coding-agent' ? '编程代理' : '纯对话'}`}
                       </div>
                       {p.notes && (
-                        <div style={{ fontSize: 11.5, color: 'var(--muted)', marginTop: 3 }}>{p.notes}</div>
+                        <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginTop: 3 }}>{p.notes}</div>
                       )}
 
                       {probe && (
@@ -565,7 +563,7 @@ export const SettingsModal: React.FC<Props> = ({
                             border: `1px solid ${probe.ok ? 'rgba(34,197,94,0.35)' : 'rgba(239,68,68,0.4)'}`,
                           }}
                         >
-                          <div style={{ fontWeight: 700, color: probe.ok ? '#4ade80' : '#fca5a5' }}>
+                          <div style={{ fontWeight: 600, color: probe.ok ? 'var(--ok-text)' : 'var(--err-text)' }}>
                             {probe.ok
                               ? `✓ 握手成功（${probe.elapsedMs} 毫秒）· ${probe.initializeResult?.agentInfo?.name || ''} ${probe.initializeResult?.agentInfo?.version || ''}`
                               : `✗ 握手失败（${probe.elapsedMs} 毫秒）：${probe.error}`}
@@ -578,7 +576,7 @@ export const SettingsModal: React.FC<Props> = ({
                                 maxHeight: 100,
                                 overflow: 'auto',
                                 fontSize: 11,
-                                color: '#94a3b8',
+                                color: 'var(--text-tertiary)',
                                 whiteSpace: 'pre-wrap',
                               }}
                             >
@@ -637,9 +635,9 @@ export const SettingsModal: React.FC<Props> = ({
                   style={{
                     marginTop: 14,
                     padding: 14,
-                    borderRadius: 10,
-                    background: '#020617',
-                    border: '1px solid #3b82f6',
+                    borderRadius: 12,
+                    background: 'var(--bg-sidebar)',
+                    border: '1px solid var(--accent)',
                   }}
                 >
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>

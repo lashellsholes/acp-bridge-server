@@ -5,11 +5,17 @@ import {
   ArrowLeft,
   Eye,
   EyeOff,
-  Plus,
+  FolderOpen,
+  Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
   RefreshCw,
   RotateCcw,
-  Server,
   Settings,
+  Sparkles,
+  SquarePen,
+  Sun,
+  Terminal,
   Trash2,
 } from 'lucide-react';
 import { HttpAcpClient, tryAutoApprovePermission } from './acp-client';
@@ -91,7 +97,20 @@ function saveLocalHistory(providerId: string, sessionId: string, msgs: ChatTurnI
   }
 }
 
+function loadSavedTheme(): 'light' | 'dark' {
+  try {
+    const v = localStorage.getItem('acp_theme');
+    if (v === 'dark' || v === 'light') return v;
+  } catch {
+    // ignore
+  }
+  return 'light';
+}
+
 export function App() {
+  const [theme, setTheme] = useState<'light' | 'dark'>(loadSavedTheme);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(false);
+
   const [serverPort, setServerPort] = useState<number>(8787);
   const [serverRuntime, setServerRuntime] = useState<{ cliPath: string; nodePath: string }>({
     cliPath: '/path/to/acp-bridge-server/server/dist/cli.js',
@@ -142,6 +161,18 @@ export function App() {
   activeSessionRef.current = activeSessionId;
   const activeProviderRef = useRef<string>('');
   activeProviderRef.current = activeProviderId;
+
+  // Apply light/dark theme to body
+  useEffect(() => {
+    document.body.dataset.theme = theme;
+    try {
+      localStorage.setItem('acp_theme', theme);
+    } catch {
+      // ignore
+    }
+  }, [theme]);
+
+  const toggleTheme = () => setTheme((t) => (t === 'light' ? 'dark' : 'light'));
 
   // Persist messages locally whenever updated
   useEffect(() => {
@@ -414,7 +445,6 @@ export function App() {
         await loadMetadata();
         if (clientRef.current !== client) return;
 
-        // Load persisted archive/trash states for this provider
         try {
           const stRes = await api.getSessionStates(providerId);
           if (clientRef.current === client) {
@@ -424,19 +454,18 @@ export function App() {
           // ignore
         }
 
-        // Try fetching persisted sessions if advertised by agent
-        let existingSessions: SessionSummary[] = [];
         if ((initRes.agentCapabilities as any)?.sessionCapabilities?.list) {
           try {
             const listRes = await client.conn!.listSessions({});
-            existingSessions = (listRes.sessions || []).map((s) => ({
-              sessionId: s.sessionId,
-              cwd: s.cwd,
-              title: s.title || s.sessionId.slice(0, 12),
-              updatedAt: s.updatedAt || undefined,
-            }));
             if (clientRef.current === client) {
-              setSessions(existingSessions);
+              setSessions(
+                (listRes.sessions || []).map((s) => ({
+                  sessionId: s.sessionId,
+                  cwd: s.cwd,
+                  title: s.title || s.sessionId.slice(0, 12),
+                  updatedAt: s.updatedAt || undefined,
+                })),
+              );
             }
           } catch {
             // optional
@@ -737,6 +766,15 @@ export function App() {
       { id: `u_${Date.now()}`, role: 'user', text, ts: Date.now() },
     ]);
 
+    // Auto-title fresh "新对话" sessions from the first user prompt
+    setSessions((prev) =>
+      prev.map((s) =>
+        s.sessionId === sid && (!s.title || s.title === '新对话')
+          ? { ...s, title: text.replace(/\s+/g, ' ').slice(0, 28) }
+          : s,
+      ),
+    );
+
     try {
       const res = await client.conn.prompt({
         sessionId: sid,
@@ -843,18 +881,30 @@ export function App() {
     return (
       <div className="token-gate">
         <form className="token-box" onSubmit={handleUnlock}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10 }}>
-            <Server size={20} color="#60a5fa" />
-            <h2 style={{ margin: 0, fontSize: 18 }}>ACP 桥接控制台</h2>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 14 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
+              <span className="brand-mark">
+                <Sparkles size={15} />
+              </span>
+              <h2 style={{ margin: 0, fontSize: 18, fontWeight: 600 }}>ACP 桥接控制台</h2>
+            </div>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={toggleTheme}
+              title={theme === 'light' ? '切换到深色外观' : '切换到浅色外观'}
+            >
+              {theme === 'light' ? <Moon size={16} /> : <Sun size={16} />}
+            </button>
           </div>
-          <p style={{ color: 'var(--muted)', fontSize: 13, lineHeight: 1.6, marginTop: 0 }}>
+          <p style={{ color: 'var(--text-secondary)', fontSize: 13, lineHeight: 1.65, marginTop: 0 }}>
             请输入服务端生成的访问令牌以解锁连接（位于服务器的{' '}
             <code className="inline-code">~/.config/acp-bridge-server/token</code> 或启动日志中）。
           </p>
           {authError && (
-            <div style={{ color: '#fca5a5', fontSize: 12.5, marginBottom: 10 }}>{authError}</div>
+            <div style={{ color: 'var(--err-text)', fontSize: 12.5, marginBottom: 10 }}>{authError}</div>
           )}
-          <div className="field" style={{ marginBottom: 14 }}>
+          <div className="field" style={{ marginBottom: 16 }}>
             <label>访问令牌</label>
             <input
               className="input mono"
@@ -865,7 +915,7 @@ export function App() {
               onChange={(e) => setTokenDraft(e.target.value)}
             />
           </div>
-          <button className="btn btn-primary" style={{ width: '100%', padding: '9px 12px' }} type="submit">
+          <button className="btn btn-primary" style={{ width: '100%', height: 38, borderRadius: 10 }} type="submit">
             连接本地服务（127.0.0.1:{serverPort}）
           </button>
         </form>
@@ -877,21 +927,23 @@ export function App() {
   const readyProviders = enabledProviders.filter((p) => p.status.running || p.status.available);
   const unavailableProviders = enabledProviders.filter((p) => !p.status.running && !p.status.available);
   const activeProvider = providers.find((p) => p.id === activeProviderId);
+  const activeSessionObj = sessions.find((s) => s.sessionId === activeSessionId);
+  const isHero = messages.length === 0;
 
   const renderProviderButton = (p: PublicProvider) => (
     <button
       key={p.id}
-      className={`nav-item ${p.id === activeProviderId ? 'active' : ''}`}
+      className={`nav-row ${p.id === activeProviderId ? 'active' : ''}`}
       onClick={() => void connectProvider(p.id)}
     >
-      <div className="nav-item-main">
-        <div className="nav-item-title">{p.name}</div>
-        <div className="nav-item-sub">
+      <div className="nav-row-main">
+        <div className="nav-row-title">{p.name}</div>
+        <div className="nav-row-sub">
           {p.kind === 'direct-api' ? `直连接口 · ${p.defaultModel}` : p.command}
         </div>
       </div>
       <span
-        className={`dot ${p.status.running ? 'ok' : p.status.available ? 'warn' : 'err'}`}
+        className={`status-dot ${p.status.running ? 'ok' : p.status.available ? 'warn' : 'err'}`}
         title={
           p.status.running
             ? '运行中'
@@ -904,310 +956,396 @@ export function App() {
   );
 
   return (
-    <div className="app-shell">
-      <header className="topbar">
-        <div className="topbar-left">
-          <div className="brand">
-            <Server size={16} color="#60a5fa" />
-            <span>ACP 桥接控制台</span>
-          </div>
-          <span
-            className={`badge ${
-              connState === 'connected' ? 'ok' : connState === 'disconnected' ? 'err' : 'warn'
-            }`}
-            title={connDetail || agentTitle}
-          >
-            <span
-              className={`dot ${
-                connState === 'connected' ? 'ok' : connState === 'disconnected' ? 'err' : 'warn'
-              }`}
-            />
-            {connState === 'connected'
-              ? `已连接 · ${activeProvider?.name || agentTitle || activeProviderId}`
-              : connState === 'connecting'
-                ? '连接中...'
-                : connState === 'reconnecting'
-                  ? `重连中 ${connDetail}`
-                  : connDetail || '未连接'}
-          </span>
-        </div>
-
-        <div className="topbar-right">
-          {activeProviderId && (
-            <button
-              className="btn btn-sm"
-              onClick={() => void connectProvider(activeProviderId)}
-              title="重新连接当前服务"
-            >
-              <RefreshCw size={12} /> 重连
-            </button>
-          )}
-          <button className="btn btn-sm btn-primary" onClick={() => setSettingsOpen(true)}>
-            <Settings size={13} /> 设置与服务管理
-          </button>
-        </div>
-      </header>
-
-      <div className="main-layout">
-        <aside className="sidebar">
-          <div className="sidebar-section">
-            <div className="sidebar-label">
-              <span>服务列表</span>
+    <div className="app-frame">
+      {/* Left Sidebar (dsh collapsible AppFrame rail) */}
+      <aside className={`sidebar ${sidebarCollapsed ? 'collapsed' : ''}`}>
+        {sidebarCollapsed ? (
+          <>
+            <div className="sidebar-top">
               <button
-                className="btn btn-sm"
-                style={{ padding: '2px 6px', fontSize: 11 }}
-                onClick={() => setSettingsOpen(true)}
+                className="icon-btn"
+                onClick={() => setSidebarCollapsed(false)}
+                title="展开侧边栏"
               >
-                + 管理
+                <PanelLeftOpen size={18} />
               </button>
             </div>
-            <div className="provider-list" style={{ maxHeight: '42vh' }}>
-              {readyProviders.map(renderProviderButton)}
-              {unavailableProviders.length > 0 && (
-                <details open={readyProviders.length === 0} style={{ marginTop: readyProviders.length ? 6 : 0 }}>
-                  <summary
-                    style={{
-                      fontSize: 11,
-                      color: 'var(--muted)',
-                      cursor: 'pointer',
-                      padding: '4px 6px',
-                      userSelect: 'none',
-                    }}
-                  >
-                    未检测到 / 待配置 ({unavailableProviders.length})
-                  </summary>
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 4, opacity: 0.72 }}>
-                    {unavailableProviders.map(renderProviderButton)}
-                  </div>
-                </details>
-              )}
+            <div className="rail-stack">
+              <button
+                className="icon-btn"
+                disabled={connState !== 'connected' || streaming}
+                onClick={() => void handleNewSession()}
+                title="新建会话"
+              >
+                <SquarePen size={17} />
+              </button>
+              <button
+                className="icon-btn"
+                onClick={() => {
+                  setSidebarCollapsed(false);
+                  setSessionView('trash');
+                }}
+                title={`回收站 (${trashedSessions.length})`}
+              >
+                <Trash2 size={17} />
+              </button>
             </div>
-          </div>
+            <div className="rail-foot">
+              <button
+                className="icon-btn"
+                onClick={toggleTheme}
+                title={theme === 'light' ? '切换到深色外观' : '切换到浅色外观'}
+              >
+                {theme === 'light' ? <Moon size={17} /> : <Sun size={17} />}
+              </button>
+              <button
+                className="icon-btn"
+                onClick={() => setSettingsOpen(true)}
+                title="设置与服务管理"
+              >
+                <Settings size={17} />
+              </button>
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="sidebar-top">
+              <button
+                className="brand-btn"
+                onClick={() => void handleNewSession()}
+                title="新建会话"
+              >
+                <span className="brand-mark">
+                  <Sparkles size={14} />
+                </span>
+                <span className="brand-title">ACP 控制台</span>
+              </button>
+              <button
+                className="icon-btn"
+                onClick={() => setSidebarCollapsed(true)}
+                title="收起侧边栏"
+              >
+                <PanelLeftClose size={17} />
+              </button>
+            </div>
 
-          <div className="sidebar-section">
-            <div className="sidebar-label">
-              <span>工作目录</span>
-            </div>
-            <input
-              className="input mono"
-              style={{ width: '100%', fontSize: 11.5 }}
-              list="fav-cwds"
-              value={cwdInput}
-              onChange={(e) => setCwdInput(e.target.value)}
-              placeholder="/home/yser/Projects"
-            />
-            <datalist id="fav-cwds">
-              {(settings.favoriteCwds || []).map((c) => (
-                <option key={c} value={c} />
-              ))}
-            </datalist>
             <button
-              className="btn btn-primary btn-sm"
-              style={{ width: '100%', marginTop: 8 }}
+              className="new-session-btn"
               disabled={connState !== 'connected' || streaming}
               onClick={() => void handleNewSession()}
             >
-              <Plus size={13} /> 新建会话
+              <SquarePen size={15} />
+              <span>新建会话</span>
             </button>
-          </div>
 
-          <div className="session-panel">
-            <div className="sidebar-label">
-              <span>
-                {sessionView === 'trash'
-                  ? `回收站 (${trashedSessions.length})`
-                  : `会话列表 (${activeSessions.length})`}
-              </span>
-              {sessionView === 'trash' && trashedSessions.length > 0 && (
-                <button
-                  className="btn btn-sm btn-danger"
-                  style={{ padding: '2px 6px', fontSize: 11 }}
-                  onClick={() => void handleEmptyTrash()}
-                >
-                  清空
-                </button>
-              )}
-            </div>
-
-            <div className="session-filter-bar">
-              {sessionView === 'list' ? (
-                <>
-                  <button
-                    className={`session-pill ${showArchived ? 'active' : ''}`}
-                    onClick={() => setShowArchived((v) => !v)}
-                    title={showArchived ? '点击隐藏已存档会话' : '点击显示已存档会话'}
-                  >
-                    {showArchived ? <EyeOff size={11} /> : <Eye size={11} />}
-                    <span>
-                      {showArchived ? '隐藏已存档' : '显示已存档'} ({archivedSessions.length})
-                    </span>
+            <div className="sidebar-scroll">
+              <div className="sidebar-group">
+                <div className="sidebar-group-head">
+                  <span>服务列表</span>
+                  <button className="link-btn" onClick={() => setSettingsOpen(true)}>
+                    管理
                   </button>
-                  <button
-                    className="session-pill"
-                    onClick={() => setSessionView('trash')}
-                    title="打开回收站，可恢复已删除的会话"
-                  >
-                    <Trash2 size={11} />
-                    <span>回收站 ({trashedSessions.length})</span>
-                  </button>
-                </>
-              ) : (
-                <button
-                  className="session-pill active"
-                  style={{ width: '100%', justifyContent: 'center' }}
-                  onClick={() => setSessionView('list')}
-                >
-                  <ArrowLeft size={11} />
-                  <span>返回会话列表</span>
-                </button>
-              )}
-            </div>
-
-            <div className="session-list">
-              {sessionView === 'trash' ? (
-                trashedSessions.length === 0 ? (
-                  <div style={{ fontSize: 12, color: 'var(--muted)', padding: '8px 4px', lineHeight: 1.5 }}>
-                    回收站为空。只有先「存档」的会话才可以删除到回收站。
-                  </div>
-                ) : (
-                  trashedSessions.map((s) => (
-                    <div key={s.sessionId} className="nav-item session-trashed">
-                      <div className="nav-item-main">
-                        <div className="nav-item-title">{s.title || s.sessionId.slice(0, 12)}</div>
-                        <div className="nav-item-sub mono">{s.cwd}</div>
-                      </div>
-                      <div className="session-actions">
-                        <button
-                          className="icon-act ok"
-                          title="恢复会话到列表"
-                          onClick={(e) => void handleRestoreSession(e, s)}
-                        >
-                          <RotateCcw size={12} />
-                        </button>
-                        <button
-                          className="icon-act danger"
-                          title="彻底删除（不可恢复）"
-                          onClick={(e) => void handlePurgeSession(e, s)}
-                        >
-                          <Trash2 size={12} />
-                        </button>
-                      </div>
-                    </div>
-                  ))
-                )
-              ) : (
-                <>
-                  {activeSessions.length === 0 ? (
-                    <div style={{ fontSize: 12, color: 'var(--muted)', padding: '6px 4px' }}>
-                      暂无活跃会话，点击「新建会话」或直接发送消息。
-                    </div>
-                  ) : (
-                    activeSessions.map((s) => (
-                      <div
-                        key={s.sessionId}
-                        className={`nav-item ${s.sessionId === activeSessionId ? 'active' : ''}`}
-                        style={{ cursor: 'pointer' }}
-                        onClick={() => void handleSelectSession(s)}
+                </div>
+                <div className="provider-list">
+                  {readyProviders.map(renderProviderButton)}
+                  {unavailableProviders.length > 0 && (
+                    <details open={readyProviders.length === 0} style={{ marginTop: readyProviders.length ? 4 : 0 }}>
+                      <summary
+                        style={{
+                          fontSize: 11.5,
+                          color: 'var(--text-tertiary)',
+                          cursor: 'pointer',
+                          padding: '4px 10px',
+                          userSelect: 'none',
+                        }}
                       >
-                        <div className="nav-item-main">
-                          <div className="nav-item-title">{s.title || s.sessionId.slice(0, 12)}</div>
-                          <div className="nav-item-sub mono">{s.cwd}</div>
-                        </div>
-                        <div className="session-actions">
-                          <button
-                            className="icon-act"
-                            title="存档会话（存档后才可删除）"
-                            onClick={(e) => void handleArchiveSession(e, s)}
-                          >
-                            <Archive size={12} />
-                          </button>
-                        </div>
+                        未检测到 / 待配置 ({unavailableProviders.length})
+                      </summary>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 2, marginTop: 2, opacity: 0.72 }}>
+                        {unavailableProviders.map(renderProviderButton)}
                       </div>
-                    ))
+                    </details>
                   )}
+                </div>
+              </div>
 
-                  {showArchived && (
-                    <div className="archived-group">
-                      <div className="archived-divider">
-                        <span>已存档 ({archivedSessions.length})</span>
+              <div className="session-panel">
+                <div className="sidebar-group-head" style={{ paddingLeft: 6, paddingRight: 4 }}>
+                  <span>
+                    {sessionView === 'trash'
+                      ? `回收站 (${trashedSessions.length})`
+                      : `会话 (${activeSessions.length})`}
+                  </span>
+                  {sessionView === 'trash' && trashedSessions.length > 0 && (
+                    <button className="link-btn danger" onClick={() => void handleEmptyTrash()}>
+                      清空
+                    </button>
+                  )}
+                </div>
+
+                <div className="session-filter-bar">
+                  {sessionView === 'list' ? (
+                    <>
+                      <button
+                        className={`session-pill ${showArchived ? 'active' : ''}`}
+                        onClick={() => setShowArchived((v) => !v)}
+                        title={showArchived ? '点击隐藏已存档会话' : '点击显示已存档会话'}
+                      >
+                        {showArchived ? <EyeOff size={11} /> : <Eye size={11} />}
+                        <span>
+                          {showArchived ? '隐藏存档' : '已存档'} ({archivedSessions.length})
+                        </span>
+                      </button>
+                      <button
+                        className="session-pill"
+                        onClick={() => setSessionView('trash')}
+                        title="打开回收站，可恢复已删除会话"
+                      >
+                        <Trash2 size={11} />
+                        <span>回收站 ({trashedSessions.length})</span>
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      className="session-pill active"
+                      style={{ width: '100%' }}
+                      onClick={() => setSessionView('list')}
+                    >
+                      <ArrowLeft size={11} />
+                      <span>返回会话列表</span>
+                    </button>
+                  )}
+                </div>
+
+                <div className="session-list">
+                  {sessionView === 'trash' ? (
+                    trashedSessions.length === 0 ? (
+                      <div className="session-empty">
+                        回收站为空。只有先「存档」的会话才可以删除到回收站。
                       </div>
-                      {archivedSessions.length === 0 ? (
-                        <div style={{ fontSize: 11.5, color: 'var(--muted)', padding: '4px 4px' }}>
-                          暂无已存档会话。
+                    ) : (
+                      trashedSessions.map((s) => (
+                        <div key={s.sessionId} className="nav-row session-trashed">
+                          <div className="nav-row-main">
+                            <div className="nav-row-title">{s.title || s.sessionId.slice(0, 12)}</div>
+                            <div className="nav-row-sub mono">{s.cwd}</div>
+                          </div>
+                          <div className="session-actions" style={{ opacity: 1 }}>
+                            <button
+                              className="icon-act ok"
+                              title="恢复会话到列表"
+                              onClick={(e) => void handleRestoreSession(e, s)}
+                            >
+                              <RotateCcw size={13} />
+                            </button>
+                            <button
+                              className="icon-act danger"
+                              title="彻底删除（不可恢复）"
+                              onClick={(e) => void handlePurgeSession(e, s)}
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          </div>
                         </div>
+                      ))
+                    )
+                  ) : (
+                    <>
+                      {activeSessions.length === 0 ? (
+                        <div className="session-empty">暂无活跃会话，直接输入即可开始。</div>
                       ) : (
-                        archivedSessions.map((s) => (
+                        activeSessions.map((s) => (
                           <div
                             key={s.sessionId}
-                            className={`nav-item session-archived ${s.sessionId === activeSessionId ? 'active' : ''}`}
+                            className={`nav-row ${s.sessionId === activeSessionId ? 'active' : ''}`}
                             style={{ cursor: 'pointer' }}
                             onClick={() => void handleSelectSession(s)}
                           >
-                            <div className="nav-item-main">
-                              <div className="nav-item-title">
-                                <span className="mini-tag">存档</span>
-                                {s.title || s.sessionId.slice(0, 12)}
-                              </div>
-                              <div className="nav-item-sub mono">{s.cwd}</div>
+                            <div className="nav-row-main">
+                              <div className="nav-row-title">{s.title || s.sessionId.slice(0, 12)}</div>
+                              <div className="nav-row-sub mono">{s.cwd}</div>
                             </div>
                             <div className="session-actions">
                               <button
                                 className="icon-act"
-                                title="取消存档（还原到活跃列表）"
-                                onClick={(e) => void handleUnarchiveSession(e, s)}
+                                title="存档会话（存档后才可删除）"
+                                onClick={(e) => void handleArchiveSession(e, s)}
                               >
-                                <ArchiveRestore size={12} />
-                              </button>
-                              <button
-                                className="icon-act danger"
-                                title="删除到回收站"
-                                onClick={(e) => void handleTrashSession(e, s)}
-                              >
-                                <Trash2 size={12} />
+                                <Archive size={13} />
                               </button>
                             </div>
                           </div>
                         ))
                       )}
-                    </div>
-                  )}
-                </>
-              )}
-            </div>
-          </div>
-        </aside>
 
-        <main className="content-col">
-          <ChatView
-            messages={messages}
-            streaming={streaming}
-            connected={connState === 'connected'}
-            sessionId={activeSessionId}
-            cwd={cwdInput}
-            configOptions={configOptions}
-            configBusyId={configBusyId}
-            permissionPolicy={settings.permissionPolicy}
-            usage={usage}
-            pendingPermission={pendingPerm}
-            promptText={promptText}
-            onPromptTextChange={setPromptText}
-            onSend={() => void handleSend()}
-            onCancel={() => void handleCancel()}
-            onNewSession={() => void handleNewSession()}
-            onSetConfigOption={(id, v, src) => void handleSetConfigOption(id, v, src)}
-            onChangePermissionPolicy={(pol) => void handleChangePermissionPolicy(pol)}
-            onResolvePermission={(optId) => pendingPerm?.resolve(optId)}
-            onToggleDiag={() => setDiagOpen((o) => !o)}
-            diagCount={diagEvents.length}
-          />
-          <DiagnosticsDrawer
-            open={diagOpen}
-            events={diagEvents}
-            onClear={() => setDiagEvents([])}
-            onClose={() => setDiagOpen(false)}
-          />
-        </main>
-      </div>
+                      {showArchived && (
+                        <div className="archived-group">
+                          <div className="archived-divider">已存档 ({archivedSessions.length})</div>
+                          {archivedSessions.length === 0 ? (
+                            <div className="session-empty" style={{ padding: '4px 8px' }}>
+                              暂无已存档会话。
+                            </div>
+                          ) : (
+                            archivedSessions.map((s) => (
+                              <div
+                                key={s.sessionId}
+                                className={`nav-row session-archived ${s.sessionId === activeSessionId ? 'active' : ''}`}
+                                style={{ cursor: 'pointer' }}
+                                onClick={() => void handleSelectSession(s)}
+                              >
+                                <div className="nav-row-main">
+                                  <div className="nav-row-title">
+                                    <span className="mini-tag">存档</span>
+                                    {s.title || s.sessionId.slice(0, 12)}
+                                  </div>
+                                  <div className="nav-row-sub mono">{s.cwd}</div>
+                                </div>
+                                <div className="session-actions">
+                                  <button
+                                    className="icon-act"
+                                    title="取消存档（还原到活跃列表）"
+                                    onClick={(e) => void handleUnarchiveSession(e, s)}
+                                  >
+                                    <ArchiveRestore size={13} />
+                                  </button>
+                                  <button
+                                    className="icon-act danger"
+                                    title="删除到回收站"
+                                    onClick={(e) => void handleTrashSession(e, s)}
+                                  >
+                                    <Trash2 size={13} />
+                                  </button>
+                                </div>
+                              </div>
+                            ))
+                          )}
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <div className="sidebar-foot">
+              <button className="sidebar-foot-btn" onClick={() => setSettingsOpen(true)}>
+                <Settings size={15} />
+                <span>设置与服务管理</span>
+              </button>
+              <button
+                className="icon-btn"
+                onClick={toggleTheme}
+                title={theme === 'light' ? '切换到深色外观' : '切换到浅色外观'}
+              >
+                {theme === 'light' ? <Moon size={16} /> : <Sun size={16} />}
+              </button>
+            </div>
+          </>
+        )}
+      </aside>
+
+      {/* Center Conversation Column (dsh ConversationRoot) */}
+      <main className="center-col">
+        <header className={`conv-header ${isHero ? 'hero-header' : ''}`}>
+          <div className="conv-crumbs">
+            <span className="crumb-provider">
+              <span
+                className={`status-dot ${
+                  connState === 'connected' ? 'ok' : connState === 'disconnected' ? 'err' : 'warn'
+                }`}
+              />
+              {activeProvider?.name || activeProviderId || '未选择服务'}
+            </span>
+            {!isHero && activeSessionObj && (
+              <>
+                <span className="crumb-sep">/</span>
+                <span className="crumb-title">{activeSessionObj.title || activeSessionId?.slice(0, 12)}</span>
+              </>
+            )}
+            {connState !== 'connected' && (
+              <span
+                className={`conn-pill ${connState === 'disconnected' ? 'err' : 'warn'}`}
+                title={connDetail}
+              >
+                {connState === 'connecting'
+                  ? '连接中...'
+                  : connState === 'reconnecting'
+                    ? `重连中 ${connDetail}`
+                    : connDetail || '未连接'}
+              </span>
+            )}
+          </div>
+
+          <div className="conv-header-right">
+            {!isHero && (
+              <label className="cwd-chip" title="当前工作目录（修改后点击新建会话生效）">
+                <FolderOpen size={13} />
+                <input
+                  className="cwd-chip-input"
+                  list="fav-cwds"
+                  value={cwdInput}
+                  onChange={(e) => setCwdInput(e.target.value)}
+                  placeholder="/home/yser/Projects"
+                />
+              </label>
+            )}
+            {activeProviderId && (
+              <button
+                className="header-util-btn"
+                onClick={() => void connectProvider(activeProviderId)}
+                title="重新连接当前服务"
+              >
+                <RefreshCw size={13} />
+                <span>重连</span>
+              </button>
+            )}
+            <button
+              className="header-util-btn"
+              onClick={() => setDiagOpen((o) => !o)}
+              title="查看诊断日志"
+            >
+              <Terminal size={13} />
+              <span>日志{diagEvents.length > 0 ? ` (${diagEvents.length})` : ''}</span>
+            </button>
+          </div>
+        </header>
+
+        <datalist id="fav-cwds">
+          {(settings.favoriteCwds || []).map((c) => (
+            <option key={c} value={c} />
+          ))}
+        </datalist>
+
+        <ChatView
+          messages={messages}
+          streaming={streaming}
+          connected={connState === 'connected'}
+          providerName={activeProvider?.name || agentTitle || activeProviderId}
+          sessionId={activeSessionId}
+          cwd={cwdInput}
+          onCwdChange={setCwdInput}
+          configOptions={configOptions}
+          configBusyId={configBusyId}
+          permissionPolicy={settings.permissionPolicy}
+          usage={usage}
+          pendingPermission={pendingPerm}
+          promptText={promptText}
+          onPromptTextChange={setPromptText}
+          onSend={() => void handleSend()}
+          onCancel={() => void handleCancel()}
+          onNewSession={() => void handleNewSession()}
+          onSetConfigOption={(id, v, src) => void handleSetConfigOption(id, v, src)}
+          onChangePermissionPolicy={(pol) => void handleChangePermissionPolicy(pol)}
+          onResolvePermission={(optId) => pendingPerm?.resolve(optId)}
+        />
+
+        <DiagnosticsDrawer
+          open={diagOpen}
+          events={diagEvents}
+          onClear={() => setDiagEvents([])}
+          onClose={() => setDiagOpen(false)}
+        />
+      </main>
 
       <SettingsModal
         open={settingsOpen}

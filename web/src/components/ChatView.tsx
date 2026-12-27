@@ -1,11 +1,17 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
+  Brain,
+  Check,
   CheckCircle2,
+  ChevronRight,
+  Copy,
+  FolderOpen,
   Loader2,
-  Send,
   ShieldAlert,
+  Sparkles,
   Square,
-  Terminal,
   Wrench,
   XCircle,
 } from 'lucide-react';
@@ -21,19 +27,6 @@ import {
 
 function isOptionGroup(entry: ConfigSelectOptionEntry): entry is ConfigSelectGroup {
   return 'options' in entry && Array.isArray((entry as ConfigSelectGroup).options);
-}
-
-function findChoiceDescription(options: ConfigSelectOptionEntry[] | undefined, value: string): string {
-  if (!options) return '';
-  for (const entry of options) {
-    if (isOptionGroup(entry)) {
-      const hit = entry.options.find((o) => o.value === value);
-      if (hit?.description) return hit.description;
-    } else if (entry.value === value && entry.description) {
-      return entry.description;
-    }
-  }
-  return '';
 }
 
 function getConfigLabel(opt: ConfigOptionItem): string {
@@ -143,8 +136,10 @@ interface Props {
   messages: ChatTurnItem[];
   streaming: boolean;
   connected: boolean;
+  providerName: string;
   sessionId: string | null;
   cwd: string;
+  onCwdChange: (v: string) => void;
   configOptions: ConfigOptionItem[];
   configBusyId: string;
   permissionPolicy: PermissionPolicy;
@@ -158,38 +153,159 @@ interface Props {
   onSetConfigOption: (configId: string, value: string, source?: ConfigOptionItem['source']) => void;
   onChangePermissionPolicy: (policy: PermissionPolicy) => void;
   onResolvePermission: (optionId: string | null) => void;
-  onToggleDiag: () => void;
-  diagCount: number;
 }
 
-function renderFormattedText(text: string): React.ReactNode {
+const CodeBlockCard: React.FC<{ lang: string; code: string }> = ({ lang, code }) => {
+  const [copied, setCopied] = useState(false);
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1600);
+    } catch {
+      // ignore
+    }
+  };
+  return (
+    <div className="code-card">
+      <div className="code-card-head">
+        <span className="mono">{lang || '代码'}</span>
+        <button type="button" className="link-btn" onClick={() => void handleCopy()}>
+          {copied ? (
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <Check size={12} /> 已复制
+            </span>
+          ) : (
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <Copy size={12} /> 复制
+            </span>
+          )}
+        </button>
+      </div>
+      <pre className="code-block">
+        <code>{code}</code>
+      </pre>
+    </div>
+  );
+};
+
+function renderInlineText(text: string): React.ReactNode {
+  const tokens = text.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*)/g);
+  return tokens.map((seg, i) => {
+    if (seg.startsWith('`') && seg.endsWith('`') && seg.length > 2) {
+      return (
+        <code key={i} className="inline-code">
+          {seg.slice(1, -1)}
+        </code>
+      );
+    }
+    if (seg.startsWith('**') && seg.endsWith('**') && seg.length > 4) {
+      return <strong key={i}>{seg.slice(2, -2)}</strong>;
+    }
+    return <React.Fragment key={i}>{seg}</React.Fragment>;
+  });
+}
+
+function renderMarkdownBlocks(text: string): React.ReactNode {
   if (!text) return null;
   const parts = text.split(/(```[\s\S]*?```)/g);
   return parts.map((part, idx) => {
     if (part.startsWith('```') && part.endsWith('```')) {
       const inner = part.slice(3, -3);
       const nl = inner.indexOf('\n');
-      const code = nl >= 0 ? inner.slice(nl + 1) : inner;
-      return (
-        <pre key={idx} className="code-block">
-          <code>{code}</code>
-        </pre>
-      );
+      const lang = nl >= 0 ? inner.slice(0, nl).trim() : '';
+      const code = nl >= 0 ? inner.slice(nl + 1).replace(/\n$/, '') : inner;
+      return <CodeBlockCard key={idx} lang={lang} code={code} />;
     }
-    const inlineParts = part.split(/(`[^`\n]+`)/g);
-    return (
-      <span key={idx}>
-        {inlineParts.map((seg, sIdx) =>
-          seg.startsWith('`') && seg.endsWith('`') ? (
-            <code key={sIdx} className="inline-code">
-              {seg.slice(1, -1)}
-            </code>
-          ) : (
-            <React.Fragment key={sIdx}>{seg}</React.Fragment>
-          ),
-        )}
-      </span>
-    );
+
+    const lines = part.split('\n');
+    const nodes: React.ReactNode[] = [];
+    let listItems: { ordered: boolean; items: string[] } | null = null;
+    let paraLines: string[] = [];
+
+    const flushPara = () => {
+      if (!paraLines.length) return;
+      const joined = paraLines.join('\n');
+      if (joined.trim()) {
+        nodes.push(
+          <p key={`p_${nodes.length}`} style={{ whiteSpace: 'pre-wrap' }}>
+            {renderInlineText(joined)}
+          </p>,
+        );
+      }
+      paraLines = [];
+    };
+
+    const flushList = () => {
+      if (!listItems) return;
+      const Tag = listItems.ordered ? 'ol' : 'ul';
+      nodes.push(
+        <Tag key={`l_${nodes.length}`}>
+          {listItems.items.map((item, k) => (
+            <li key={k}>{renderInlineText(item)}</li>
+          ))}
+        </Tag>,
+      );
+      listItems = null;
+    };
+
+    for (const line of lines) {
+      const hMatch = line.match(/^(#{1,4})\s+(.+)$/);
+      if (hMatch) {
+        flushPara();
+        flushList();
+        const level = hMatch[1].length;
+        const content = renderInlineText(hMatch[2]);
+        if (level === 1) nodes.push(<h1 key={`h_${nodes.length}`}>{content}</h1>);
+        else if (level === 2) nodes.push(<h2 key={`h_${nodes.length}`}>{content}</h2>);
+        else if (level === 3) nodes.push(<h3 key={`h_${nodes.length}`}>{content}</h3>);
+        else nodes.push(<h4 key={`h_${nodes.length}`}>{content}</h4>);
+        continue;
+      }
+
+      const bqMatch = line.match(/^>\s?(.*)$/);
+      if (bqMatch) {
+        flushPara();
+        flushList();
+        nodes.push(<blockquote key={`q_${nodes.length}`}>{renderInlineText(bqMatch[1])}</blockquote>);
+        continue;
+      }
+
+      const ulMatch = line.match(/^\s*[-*]\s+(.+)$/);
+      if (ulMatch) {
+        flushPara();
+        if (!listItems || listItems.ordered) {
+          flushList();
+          listItems = { ordered: false, items: [] };
+        }
+        listItems.items.push(ulMatch[1]);
+        continue;
+      }
+
+      const olMatch = line.match(/^\s*\d+\.\s+(.+)$/);
+      if (olMatch) {
+        flushPara();
+        if (!listItems || !listItems.ordered) {
+          flushList();
+          listItems = { ordered: true, items: [] };
+        }
+        listItems.items.push(olMatch[1]);
+        continue;
+      }
+
+      if (!line.trim()) {
+        flushPara();
+        flushList();
+        continue;
+      }
+
+      flushList();
+      paraLines.push(line);
+    }
+
+    flushPara();
+    flushList();
+    return <React.Fragment key={idx}>{nodes}</React.Fragment>;
   });
 }
 
@@ -197,8 +313,10 @@ export const ChatView: React.FC<Props> = ({
   messages,
   streaming,
   connected,
+  providerName,
   sessionId,
   cwd,
+  onCwdChange,
   configOptions,
   configBusyId,
   permissionPolicy,
@@ -212,23 +330,69 @@ export const ChatView: React.FC<Props> = ({
   onSetConfigOption,
   onChangePermissionPolicy,
   onResolvePermission,
-  onToggleDiag,
-  diagCount,
 }) => {
+  const scrollRef = useRef<HTMLDivElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const [showToBottom, setShowToBottom] = useState(false);
+  const [copiedId, setCopiedId] = useState<string>('');
+
+  const isHero = messages.length === 0;
+
+  // Auto-grow textarea like dsh InputBar
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 240)}px`;
+  }, [promptText, isHero]);
 
   useEffect(() => {
+    if (!showToBottom) {
+      bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    }
+  }, [messages, pendingPermission, showToBottom]);
+
+  const handleScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    setShowToBottom(dist > 140);
+  };
+
+  const scrollToBottom = () => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [messages, pendingPermission]);
+    setShowToBottom(false);
+  };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       if (!streaming && connected && promptText.trim()) onSend();
     }
   };
 
-  const renderConfigDropdown = (opt: ConfigOptionItem) => {
+  const copyMessage = async (id: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedId(id);
+      setTimeout(() => setCopiedId(''), 1500);
+    } catch {
+      // ignore
+    }
+  };
+
+  // Partition config options matching dsh InputBar layout:
+  // Left side: Mode / Collaboration / Tools + Approval Policy
+  // Right side: Model + Effort + Circular Send Button
+  const isTrailingOpt = (opt: ConfigOptionItem) => {
+    const cat = (opt.category || opt.id || '').toLowerCase();
+    return cat === 'model' || cat === 'thought_level' || cat === 'reasoning_effort' || cat.includes('effort');
+  };
+  const leftOptions = configOptions.filter((o) => !isTrailingOpt(o));
+  const rightOptions = configOptions.filter((o) => isTrailingOpt(o));
+
+  const renderSelectChip = (opt: ConfigOptionItem) => {
     if (opt.type !== 'select' || !opt.options?.length) return null;
     const curVal = String(opt.currentValue ?? '');
     let tip = '';
@@ -244,12 +408,13 @@ export const ChatView: React.FC<Props> = ({
         break;
       }
     }
-    if (!tip) tip = findChoiceDescription(opt.options, curVal) || getConfigLabel(opt);
+    if (!tip) tip = opt.description || getConfigLabel(opt);
+
     return (
-      <label key={opt.id} className="ctrl-pill" title={tip}>
-        <span className="ctrl-pill-label">{getConfigLabel(opt)}</span>
+      <label key={opt.id} className="chip-select-wrap" title={tip}>
+        <span className="chip-select-label">{getConfigLabel(opt)}</span>
         <select
-          className="ctrl-pill-select"
+          className="chip-select"
           value={curVal}
           disabled={streaming || configBusyId === opt.id}
           onChange={(e) => onSetConfigOption(opt.id, e.target.value, opt.source)}
@@ -280,163 +445,38 @@ export const ChatView: React.FC<Props> = ({
     );
   };
 
-  return (
-    <>
-      <div className="chat-subbar">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          <span className="badge mono">{sessionId ? `会话：${sessionId.slice(0, 14)}` : '未创建会话'}</span>
-          {cwd && (
-            <span className="badge mono" title={cwd}>
-              📁 {cwd}
-            </span>
-          )}
-        </div>
+  const renderComposerCard = (heroMode: boolean) => (
+    <div className="composer-card">
+      <textarea
+        ref={textareaRef}
+        className={`composer-textarea ${heroMode ? 'hero-textarea' : ''}`}
+        rows={heroMode ? 2 : 1}
+        placeholder={
+          connected
+            ? '输入你的任务或问题（回车发送，Shift+回车换行）...'
+            : '请先在左侧选择并连接一个可用服务...'
+        }
+        disabled={!connected}
+        value={promptText}
+        onChange={(e) => onPromptTextChange(e.target.value)}
+        onKeyDown={handleKeyDown}
+      />
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          {usage && usage.size > 0 && (
-            <span className="badge mono">
-              上下文：{usage.used.toLocaleString()} / {usage.size.toLocaleString()}
-            </span>
-          )}
-          <button className="btn btn-sm" onClick={onToggleDiag}>
-            <Terminal size={12} /> 诊断日志 ({diagCount})
-          </button>
-        </div>
-      </div>
-
-      <div className="chat-messages">
-        {messages.length === 0 && (
-          <div
-            style={{
-              margin: 'auto',
-              textAlign: 'center',
-              color: 'var(--muted)',
-              maxWidth: 520,
-              lineHeight: 1.7,
-            }}
-          >
-            <div style={{ fontSize: 16, fontWeight: 700, color: 'var(--text)', marginBottom: 6 }}>
-              对话服务已就绪
-            </div>
-            <div>
-              在左侧选择本机已登录的编程助手或内置直连模型接口，直接在下方切换模型、思考深度、权限模式与弹窗审批策略即可开始对话。
-            </div>
-          </div>
-        )}
-
-        {messages.map((m) => (
-          <div key={m.id} className={`msg-card ${m.role}`}>
-            <div className="msg-header">
-              <span>{m.role === 'user' ? '👤 我' : m.role === 'assistant' ? '🤖 助手' : 'ℹ️ 系统'}</span>
-              <span className="mono" style={{ fontWeight: 500 }}>
-                {m.stopReason ? `[${localizeStopReason(m.stopReason)}] ` : ''}
-                {new Date(m.ts).toLocaleTimeString()}
-              </span>
-            </div>
-
-            {m.thought && (
-              <details className="thought-box" open={streaming && m === messages[messages.length - 1]}>
-                <summary>💭 思考过程 ({m.thought.length} 字)</summary>
-                <div style={{ marginTop: 6, whiteSpace: 'pre-wrap' }}>{m.thought}</div>
-              </details>
-            )}
-
-            {m.toolCalls && m.toolCalls.length > 0 && (
-              <div style={{ marginBottom: 8 }}>
-                {m.toolCalls.map((tc) => (
-                  <details key={tc.toolCallId} className="tool-card">
-                    <summary className="tool-card-head" style={{ cursor: 'pointer', listStyle: 'none' }}>
-                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                        <Wrench size={12} />
-                        <strong>{tc.title || tc.toolCallId}</strong>
-                      </span>
-                      <span
-                        className={`badge ${
-                          tc.status === 'completed'
-                            ? 'ok'
-                            : tc.status === 'failed'
-                              ? 'err'
-                              : 'warn'
-                        }`}
-                      >
-                        {tc.status === 'completed' && <CheckCircle2 size={11} />}
-                        {tc.status === 'failed' && <XCircle size={11} />}
-                        {(tc.status === 'pending' || tc.status === 'in_progress') && (
-                          <Loader2 size={11} />
-                        )}
-                        {localizeToolStatus(tc.status)}
-                      </span>
-                    </summary>
-                    {tc.rawInput !== undefined && (
-                      <pre className="code-block" style={{ fontSize: 11.5, marginTop: 6 }}>
-                        {typeof tc.rawInput === 'string'
-                          ? tc.rawInput
-                          : JSON.stringify(tc.rawInput, null, 2)}
-                      </pre>
-                    )}
-                    {tc.outputText && (
-                      <pre className="code-block" style={{ fontSize: 11.5, color: '#a7f3d0' }}>
-                        {tc.outputText}
-                      </pre>
-                    )}
-                  </details>
-                ))}
-              </div>
-            )}
-
-            <div className="msg-body">{renderFormattedText(m.text)}</div>
-          </div>
-        ))}
-        <div ref={bottomRef} />
-      </div>
-
-      {pendingPermission && (
-        <div style={{ padding: '0 22px' }}>
-          <div className="perm-banner">
-            <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 700, color: '#fbbf24' }}>
-              <ShieldAlert size={16} />
-              助手请求执行权限：{pendingPermission.toolCall.title || pendingPermission.toolCall.toolCallId}
-            </div>
-            {pendingPermission.toolCall.rawInput !== undefined && (
-              <pre className="code-block" style={{ maxHeight: 140, margin: '8px 0', fontSize: 11.5 }}>
-                {JSON.stringify(pendingPermission.toolCall.rawInput, null, 2)}
-              </pre>
-            )}
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
-              {pendingPermission.options.map((opt) => (
-                <button
-                  key={opt.optionId}
-                  className={`btn btn-sm ${
-                    opt.kind?.startsWith('allow') ? 'btn-primary' : 'btn-danger'
-                  }`}
-                  onClick={() => onResolvePermission(opt.optionId)}
-                >
-                  {localizePermOptionName(opt)}
-                </button>
-              ))}
-              <button className="btn btn-sm" onClick={() => onResolvePermission(null)}>
-                取消
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      <div className="composer-wrap">
-        <div className="composer-toolbar">
-          {configOptions.map(renderConfigDropdown)}
+      <div className="composer-row">
+        <div className="composer-group">
+          {leftOptions.map(renderSelectChip)}
           {connected && !sessionId && (
-            <button className="btn btn-sm" onClick={onNewSession}>
-              初始化会话以加载模型与思考深度选项
+            <button type="button" className="btn btn-sm" onClick={onNewSession}>
+              初始化会话
             </button>
           )}
           <label
-            className="ctrl-pill"
+            className="chip-select-wrap"
             title="当助手发起工具权限审批弹窗时，前端默认的响应策略"
           >
-            <span className="ctrl-pill-label">弹窗审批</span>
+            <span className="chip-select-label">弹窗审批</span>
             <select
-              className="ctrl-pill-select"
+              className="chip-select"
               value={permissionPolicy}
               onChange={(e) => onChangePermissionPolicy(e.target.value as PermissionPolicy)}
             >
@@ -446,35 +486,254 @@ export const ChatView: React.FC<Props> = ({
             </select>
           </label>
         </div>
-        <div className="composer-inner">
-          <textarea
-            className="textarea"
-            placeholder={
-              connected
-                ? '输入任务或问题（回车发送，Shift+回车换行）...'
-                : '请先在左侧选择并连接一个服务...'
-            }
-            disabled={!connected}
-            value={promptText}
-            onChange={(e) => onPromptTextChange(e.target.value)}
-            onKeyDown={handleKeyDown}
-          />
+
+        <div className="composer-group-right">
+          {rightOptions.map(renderSelectChip)}
           {streaming ? (
-            <button className="btn btn-danger" style={{ height: 44 }} onClick={onCancel}>
-              <Square size={14} /> 停止
+            <button
+              type="button"
+              className="send-circle-btn stop"
+              onClick={onCancel}
+              title="停止生成"
+            >
+              <Square size={13} fill="currentColor" />
             </button>
           ) : (
             <button
-              className="btn btn-primary"
-              style={{ height: 44 }}
+              type="button"
+              className="send-circle-btn"
               disabled={!connected || !promptText.trim()}
               onClick={onSend}
+              title="发送（回车）"
             >
-              <Send size={14} /> 发送
+              <ArrowUp size={16} strokeWidth={2.4} />
             </button>
           )}
         </div>
       </div>
-    </>
+    </div>
+  );
+
+  const renderPermissionBanner = () =>
+    pendingPermission ? (
+      <div className="perm-wrap">
+        <div className="perm-banner">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 600, color: 'var(--warn-text)' }}>
+            <ShieldAlert size={16} />
+            助手请求执行权限：{pendingPermission.toolCall.title || pendingPermission.toolCall.toolCallId}
+          </div>
+          {pendingPermission.toolCall.rawInput !== undefined && (
+            <pre className="code-block-plain" style={{ maxHeight: 140, margin: '8px 0' }}>
+              {JSON.stringify(pendingPermission.toolCall.rawInput, null, 2)}
+            </pre>
+          )}
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
+            {pendingPermission.options.map((opt) => (
+              <button
+                key={opt.optionId}
+                className={`btn btn-sm ${
+                  opt.kind?.startsWith('allow') ? 'btn-primary' : 'btn-danger'
+                }`}
+                onClick={() => onResolvePermission(opt.optionId)}
+              >
+                {localizePermOptionName(opt)}
+              </button>
+            ))}
+            <button className="btn btn-sm" onClick={() => onResolvePermission(null)}>
+              取消
+            </button>
+          </div>
+        </div>
+      </div>
+    ) : null;
+
+  return (
+    <div className="chat-body">
+      <div
+        ref={scrollRef}
+        className={`chat-scroll ${isHero ? 'hero-mode' : ''}`}
+        onScroll={handleScroll}
+      >
+        {isHero ? (
+          <div className="hero-stack">
+            <div className="hero-headline">
+              <Sparkles size={24} color="var(--accent)" />
+              <span>今天想处理什么任务？</span>
+              {providerName && <span className="hero-badge">{providerName}</span>}
+            </div>
+
+            <div className="hero-workspace-row">
+              <label className="hero-cwd-box" title="新会话的工作目录">
+                <FolderOpen size={14} />
+                <input
+                  className="hero-cwd-input"
+                  list="fav-cwds"
+                  value={cwd}
+                  onChange={(e) => onCwdChange(e.target.value)}
+                  placeholder="/home/yser/Projects"
+                />
+              </label>
+              <span className="hero-subhint">
+                {sessionId ? `会话已就绪` : connected ? '发送消息自动创建会话' : '等待服务连接'}
+              </span>
+            </div>
+
+            {renderPermissionBanner()}
+            {renderComposerCard(true)}
+          </div>
+        ) : (
+          <>
+            <div className="chat-column">
+              {messages.map((m, idx) => {
+                const isLast = idx === messages.length - 1;
+                if (m.role === 'user') {
+                  return (
+                    <div key={m.id} className="msg-user-row">
+                      <div className="msg-user-bubble">{m.text}</div>
+                    </div>
+                  );
+                }
+                if (m.role === 'system') {
+                  return (
+                    <div key={m.id} className="msg-system-row">
+                      <div className="msg-system-pill">{m.text}</div>
+                    </div>
+                  );
+                }
+
+                const thoughtPreview = (m.thought || '').replace(/\s+/g, ' ').trim();
+                return (
+                  <div key={m.id} className="msg-assistant-row">
+                    {m.thought && (
+                      <details className="disclosure-box" open={streaming && isLast && !m.text}>
+                        <summary className="disclosure-summary">
+                          <ChevronRight size={13} className="disclosure-chevron" />
+                          <Brain size={13} />
+                          <span>思考过程</span>
+                          {thoughtPreview && (
+                            <>
+                              <span className="disclosure-dot-sep" />
+                              <span className="disclosure-preview">{thoughtPreview}</span>
+                            </>
+                          )}
+                        </summary>
+                        <div className="disclosure-body">{m.thought}</div>
+                      </details>
+                    )}
+
+                    {m.toolCalls && m.toolCalls.length > 0 && (
+                      <div className="tool-list">
+                        {m.toolCalls.map((tc) => (
+                          <details key={tc.toolCallId} className="disclosure-box">
+                            <summary className="disclosure-summary">
+                              <ChevronRight size={13} className="disclosure-chevron" />
+                              <Wrench size={13} />
+                              <span className="mono" style={{ fontSize: 12.5, color: 'var(--text-primary)' }}>
+                                {tc.title || tc.toolCallId}
+                              </span>
+                              <span
+                                className={`tool-status-badge ${
+                                  tc.status === 'completed'
+                                    ? 'ok'
+                                    : tc.status === 'failed'
+                                      ? 'err'
+                                      : 'warn'
+                                }`}
+                              >
+                                {tc.status === 'completed' && <CheckCircle2 size={11} />}
+                                {tc.status === 'failed' && <XCircle size={11} />}
+                                {(tc.status === 'pending' || tc.status === 'in_progress') && (
+                                  <Loader2 size={11} className="spin" />
+                                )}
+                                {localizeToolStatus(tc.status)}
+                              </span>
+                            </summary>
+                            <div className="disclosure-body">
+                              {tc.rawInput !== undefined && (
+                                <pre className="code-block-plain">
+                                  {typeof tc.rawInput === 'string'
+                                    ? tc.rawInput
+                                    : JSON.stringify(tc.rawInput, null, 2)}
+                                </pre>
+                              )}
+                              {tc.outputText && (
+                                <pre className="code-block-plain" style={{ color: 'var(--ok-text)' }}>
+                                  {tc.outputText}
+                                </pre>
+                              )}
+                            </div>
+                          </details>
+                        ))}
+                      </div>
+                    )}
+
+                    {m.text && <div className="prose">{renderMarkdownBlocks(m.text)}</div>}
+
+                    {(!streaming || !isLast) && (
+                      <div className="msg-foot">
+                        {m.text && (
+                          <button
+                            type="button"
+                            className="link-btn"
+                            onClick={() => void copyMessage(m.id, m.text)}
+                          >
+                            {copiedId === m.id ? (
+                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                <Check size={12} /> 已复制
+                              </span>
+                            ) : (
+                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                <Copy size={12} /> 复制
+                              </span>
+                            )}
+                          </button>
+                        )}
+                        {m.stopReason && <span>{localizeStopReason(m.stopReason)}</span>}
+                        <span>{new Date(m.ts).toLocaleTimeString()}</span>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+
+              {streaming && (
+                <div className="running-indicator">
+                  <Loader2 size={14} className="spin" />
+                  <span>助手正在处理中...</span>
+                </div>
+              )}
+
+              <div ref={bottomRef} />
+            </div>
+
+            <div className="composer-seat">
+              {renderPermissionBanner()}
+              {renderComposerCard(false)}
+              <div className="composer-dock">
+                {usage && usage.size > 0 && (
+                  <span className="dock-item mono">
+                    上下文 {usage.used.toLocaleString()} / {usage.size.toLocaleString()}
+                  </span>
+                )}
+                {sessionId && (
+                  <span className="dock-item mono">会话 {sessionId.slice(0, 12)}</span>
+                )}
+              </div>
+            </div>
+          </>
+        )}
+      </div>
+
+      {!isHero && showToBottom && (
+        <button
+          type="button"
+          className="to-bottom-btn"
+          onClick={scrollToBottom}
+          title="回到底部"
+        >
+          <ArrowDown size={16} />
+        </button>
+      )}
+    </div>
   );
 };

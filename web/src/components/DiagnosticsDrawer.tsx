@@ -26,10 +26,10 @@ export const DiagnosticsDrawer: React.FC<Props> = ({ open, events, onClear, onCl
       </div>
       <div className="diag-body">
         {events.length === 0 ? (
-          <div style={{ color: '#475569' }}>暂无诊断日志。</div>
+          <div style={{ color: 'var(--text-tertiary)' }}>暂无诊断日志。</div>
         ) : (
           events.map((ev, idx) => (
-            <div key={idx} style={{ color: ev.stream === 'lifecycle' ? '#93c5fd' : '#fca5a5' }}>
+            <div key={idx} style={{ color: ev.stream === 'lifecycle' ? 'var(--accent-text)' : 'var(--err-text)' }}>
               [{new Date(ev.ts).toLocaleTimeString()}] [{ev.stream === 'lifecycle' ? '生命周期' : '错误输出'}] {ev.text}
             </div>
           ))
