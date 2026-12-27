@@ -1474,11 +1474,18 @@ details[open] > .disclosure-summary .disclosure-chevron {
   position: absolute;
   top: calc((100% - 120px) / 2);
   transform: translate(-50%, -50%);
-  width: 18px;
+  width: 24px;
   max-height: min(calc(100% - 210px), 420px);
   z-index: 8;
   pointer-events: auto;
   user-select: none;
+  opacity: 0;
+  transition: opacity 160ms var(--ease);
+}
+
+.turn-rail-frame:hover,
+.turn-rail-frame:focus-within {
+  opacity: 1;
 }
 
 .turn-rail-scroller {
@@ -1507,7 +1514,7 @@ details[open] > .disclosure-summary .disclosure-chevron {
 
 .turn-rail-marks {
   position: relative;
-  width: 18px;
+  width: 24px;
 }
 
 .turn-mark {
