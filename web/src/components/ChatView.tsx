@@ -345,14 +345,21 @@ export const ChatView: React.FC<Props> = ({
   const [showToBottom, setShowToBottom] = useState(false);
   const [copiedId, setCopiedId] = useState<string>('');
   const [draggingSide, setDraggingSide] = useState<'left' | 'right' | null>(null);
-  const [handleXs, setHandleXs] = useState<{ left: number; right: number } | null>(null);
+  const [railLayout, setRailLayout] = useState<{
+    leftHandle: number;
+    rightHandle: number;
+    leftRail: number;
+    rightRail: number;
+    showRails: boolean;
+  } | null>(null);
   const [activeTurn, setActiveTurn] = useState<number | null>(null);
   const [flashMsgId, setFlashMsgId] = useState<string>('');
 
   const isHero = messages.length === 0;
 
-  // Measure the actual rendered composer-card horizontal edges so both resize handles
-  // sit at the exact same pixel distance from the bottom input box on every OS / width.
+  // Measure the actual rendered composer-card edges and visible scrollport width so:
+  // 1) Left & right resize handles sit at the EXACT same pixel distance from .composer-card;
+  // 2) Left & right TurnNavigator rails sit centered symmetrically in their respective outer gutters.
   const syncHandlePositions = useCallback(() => {
     const bodyEl = bodyRef.current;
     const cardEl = composerCardRef.current;
@@ -361,20 +368,35 @@ export const ChatView: React.FC<Props> = ({
     const cardRect = cardEl.getBoundingClientRect();
     if (cardRect.width <= 0 || bodyRect.width <= 0) return;
 
+    const scrollEl = scrollRef.current;
+    const scrollbarW = scrollEl ? Math.max(0, bodyRect.width - scrollEl.clientWidth) : 0;
+    const visibleRight = bodyRect.width - scrollbarW;
+
     const gap = 14;
     const leftEdge = cardRect.left - bodyRect.left;
     const rightEdge = cardRect.right - bodyRect.left;
-    // Clamp the gap symmetrically if container is very tight so left & right gaps remain equal
-    const maxGapLeft = Math.max(4, leftEdge - 24);
-    const maxGapRight = Math.max(4, bodyRect.width - rightEdge - 12);
+    const maxGapLeft = Math.max(4, leftEdge - 20);
+    const maxGapRight = Math.max(4, visibleRight - rightEdge - 20);
     const actualGap = Math.min(gap, maxGapLeft, maxGapRight);
 
-    const nextLeft = Math.round((leftEdge - actualGap) * 2) / 2;
-    const nextRight = Math.round((rightEdge + actualGap) * 2) / 2;
-    setHandleXs((prev) =>
-      prev && prev.left === nextLeft && prev.right === nextRight
+    const leftHandle = Math.round((leftEdge - actualGap) * 2) / 2;
+    const rightHandle = Math.round((rightEdge + actualGap) * 2) / 2;
+
+    const leftGutter = leftHandle;
+    const rightGutter = visibleRight - rightHandle;
+    const leftRail = Math.round((leftHandle / 2) * 2) / 2;
+    const rightRail = Math.round((rightHandle + rightGutter / 2) * 2) / 2;
+    const showRails = leftGutter >= 18 && rightGutter >= 18;
+
+    setRailLayout((prev) =>
+      prev &&
+      prev.leftHandle === leftHandle &&
+      prev.rightHandle === rightHandle &&
+      prev.leftRail === leftRail &&
+      prev.rightRail === rightRail &&
+      prev.showRails === showRails
         ? prev
-        : { left: nextLeft, right: nextRight },
+        : { leftHandle, rightHandle, leftRail, rightRail, showRails },
     );
   }, []);
 
@@ -724,11 +746,11 @@ export const ChatView: React.FC<Props> = ({
 
   return (
     <div ref={bodyRef} className="chat-body" style={widthStyle}>
-      {handleXs && (
+      {railLayout && (
         <>
           <div
             className="width-handle left"
-            style={{ left: `${handleXs.left}px` }}
+            style={{ left: `${railLayout.leftHandle}px` }}
             data-visible={draggingSide !== null ? 'true' : undefined}
             title="拖动调整对话区域宽度（双击恢复自适应）"
             onPointerDown={startWidthDrag('left')}
@@ -736,7 +758,7 @@ export const ChatView: React.FC<Props> = ({
           />
           <div
             className="width-handle right"
-            style={{ left: `${handleXs.right}px` }}
+            style={{ left: `${railLayout.rightHandle}px` }}
             data-visible={draggingSide !== null ? 'true' : undefined}
             title="拖动调整对话区域宽度（双击恢复自适应）"
             onPointerDown={startWidthDrag('right')}
@@ -933,8 +955,23 @@ export const ChatView: React.FC<Props> = ({
         )}
       </div>
 
-      {!isHero && (
-        <TurnNavigator items={turnItems} activeTurn={activeTurn} onJump={jumpToTurn} />
+      {!isHero && railLayout?.showRails && (
+        <>
+          <TurnNavigator
+            side="left"
+            centerX={railLayout.leftRail}
+            items={turnItems}
+            activeTurn={activeTurn}
+            onJump={jumpToTurn}
+          />
+          <TurnNavigator
+            side="right"
+            centerX={railLayout.rightRail}
+            items={turnItems}
+            activeTurn={activeTurn}
+            onJump={jumpToTurn}
+          />
+        </>
       )}
 
       {!isHero && showToBottom && (

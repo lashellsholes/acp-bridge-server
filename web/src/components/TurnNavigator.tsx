@@ -9,6 +9,8 @@ export interface TurnIndexItem {
 }
 
 interface Props {
+  side: 'left' | 'right';
+  centerX: number;
   items: TurnIndexItem[];
   activeTurn: number | null;
   onJump: (item: TurnIndexItem) => void;
@@ -16,7 +18,7 @@ interface Props {
 
 const MARK_PITCH = 12;
 
-export const TurnNavigator: React.FC<Props> = ({ items, activeTurn, onJump }) => {
+export const TurnNavigator: React.FC<Props> = ({ side, centerX, items, activeTurn, onJump }) => {
   const [hoveredTurn, setHoveredTurn] = useState<number | null>(null);
   const [scrollState, setScrollState] = useState({ top: 0, fadeTop: false, fadeBottom: false });
   const scrollerRef = useRef<HTMLDivElement | null>(null);
@@ -44,7 +46,6 @@ export const TurnNavigator: React.FC<Props> = ({ items, activeTurn, onJump }) =>
     syncScrollFades();
   }, [items.length]);
 
-  // Keep active tick centered inside the rail when user isn't hovering over the rail
   useEffect(() => {
     if (pointerInsideRef.current || activeTurn === null) return;
     const el = scrollerRef.current;
@@ -70,8 +71,9 @@ export const TurnNavigator: React.FC<Props> = ({ items, activeTurn, onJump }) =>
 
   return (
     <nav
-      className="turn-rail-frame"
-      aria-label="对话段落游标索引"
+      className={`turn-rail-frame ${side}`}
+      style={{ left: `${centerX}px` }}
+      aria-label={side === 'left' ? '左侧对话段落游标索引' : '右侧对话段落游标索引'}
       onPointerEnter={() => {
         pointerInsideRef.current = true;
       }}
@@ -110,7 +112,7 @@ export const TurnNavigator: React.FC<Props> = ({ items, activeTurn, onJump }) =>
       {previewItem && (
         <div
           role="tooltip"
-          className="turn-preview"
+          className={`turn-preview ${side}`}
           style={{ '--turn-preview-center': `${previewCenter}px` } as React.CSSProperties}
         >
           <div className="turn-preview-head">
