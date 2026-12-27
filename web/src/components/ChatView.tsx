@@ -674,9 +674,9 @@ export const ChatView: React.FC<Props> = ({
       <div className="composer-row">
         <div className="composer-group">
           {leftOptions.map(renderSelectChip)}
-          {connected && !sessionId && (
-            <button type="button" className="btn btn-sm" onClick={onNewSession}>
-              初始化会话
+          {connected && !sessionId && configOptions.length === 0 && (
+            <button type="button" className="btn btn-sm" onClick={onNewSession} title="首次使用时拉取该服务的模型与选项列表">
+              加载模型与选项
             </button>
           )}
           <label

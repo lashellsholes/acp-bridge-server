@@ -99,6 +99,58 @@ function saveLocalHistory(providerId: string, sessionId: string, msgs: ChatTurnI
   }
 }
 
+function configCacheKey(providerId: string) {
+  return `acp_config_cache:${providerId}`;
+}
+
+function loadCachedConfigOptions(providerId: string, prov?: PublicProvider): ConfigOptionItem[] {
+  try {
+    const raw = localStorage.getItem(configCacheKey(providerId));
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed as ConfigOptionItem[];
+    }
+  } catch {
+    // ignore
+  }
+  if (prov?.kind === 'direct-api') {
+    const models = prov.models?.length ? prov.models : [prov.defaultModel].filter(Boolean);
+    return [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        currentValue: prov.defaultModel || models[0] || '',
+        options: models.map((m) => ({ value: m, name: m })),
+        source: 'configOption',
+      },
+      {
+        id: 'tools_mode',
+        name: 'Tools Mode',
+        category: 'tools_mode',
+        type: 'select',
+        currentValue: prov.toolsMode || 'coding-agent',
+        options: [
+          { value: 'coding-agent', name: 'coding-agent' },
+          { value: 'chat-only', name: 'chat-only' },
+        ],
+        source: 'configOption',
+      },
+    ];
+  }
+  return [];
+}
+
+function saveCachedConfigOptions(providerId: string, opts: ConfigOptionItem[]) {
+  if (!providerId || !opts.length) return;
+  try {
+    localStorage.setItem(configCacheKey(providerId), JSON.stringify(opts));
+  } catch {
+    // ignore
+  }
+}
+
 function loadSavedTheme(): 'light' | 'dark' {
   try {
     const v = localStorage.getItem('acp_theme');
@@ -324,7 +376,9 @@ export function App() {
     const kind = upd.sessionUpdate;
 
     if (kind === 'config_option_update' && Array.isArray(upd.configOptions)) {
-      setConfigOptions(upd.configOptions.map((o: any) => ({ ...o, source: 'configOption' as const })));
+      const mapped = upd.configOptions.map((o: any) => ({ ...o, source: 'configOption' as const }));
+      setConfigOptions(mapped);
+      if (activeProviderRef.current) saveCachedConfigOptions(activeProviderRef.current, mapped);
       return;
     }
     if (kind === 'current_mode_update' && typeof upd.currentModeId === 'string') {
@@ -460,7 +514,13 @@ export function App() {
       setConnDetail('');
 
       const prov = providers.find((p) => p.id === providerId);
-      if (prov?.defaultCwd) setCwdInput(prov.defaultCwd);
+      const targetCwd =
+        prov?.defaultCwd ||
+        settingsRef.current.favoriteCwds?.[0] ||
+        settingsRef.current.allowedCwds?.[0] ||
+        '/';
+      setCwdInput(targetCwd);
+      setConfigOptions(loadCachedConfigOptions(providerId, prov));
 
       const client = new HttpAcpClient(providerId, getSavedToken(), {
         onSessionUpdate: handleSessionUpdate,
@@ -540,32 +600,6 @@ export function App() {
             // optional
           }
         }
-
-        // Auto-create an active session immediately so Model / Effort / Mode controls appear right away
-        const targetCwd =
-          prov?.defaultCwd ||
-          settingsRef.current.favoriteCwds?.[0] ||
-          settingsRef.current.allowedCwds?.[0] ||
-          '/';
-        try {
-          const sessRes = await client.conn!.newSession({ cwd: targetCwd, mcpServers: [] });
-          if (clientRef.current !== client) return;
-          setActiveSessionId(sessRes.sessionId);
-          setCwdInput(targetCwd);
-          setConfigOptions(extractConfigOptions(sessRes));
-          setSessions((prev) => [
-            { sessionId: sessRes.sessionId, cwd: targetCwd, title: '新对话', updatedAt: new Date().toISOString() },
-            ...prev.filter((s) => s.sessionId !== sessRes.sessionId),
-          ]);
-        } catch (sessErr) {
-          if (clientRef.current === client) {
-            const smsg = sessErr instanceof Error ? sessErr.message : String(sessErr);
-            setDiagEvents((prev) => [
-              ...prev,
-              { stream: 'lifecycle', text: `自动创建会话失败：${smsg}`, ts: Date.now() },
-            ]);
-          }
-        }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         setConnState('disconnected');
@@ -583,7 +617,21 @@ export function App() {
     }
   }, [authed, activeProviderId, connectProvider]);
 
-  const handleNewSession = async (): Promise<string | null> => {
+  // Return to a clean draft screen without eagerly creating an empty session on the agent
+  const handleStartDraft = () => {
+    if (streaming) return;
+    setSessionView('list');
+    setActiveSessionId(null);
+    setMessages([]);
+    setUsage(null);
+    const prov = providers.find((p) => p.id === activeProviderId);
+    if (activeProviderId) {
+      setConfigOptions((prev) => (prev.length ? prev : loadCachedConfigOptions(activeProviderId, prov)));
+    }
+  };
+
+  // Actually create an ACP session (on first message send or explicit load-options request)
+  const createSessionOnAgent = async (initialTitle?: string): Promise<string | null> => {
     const client = clientRef.current;
     if (!client?.conn) return null;
     const targetCwd =
@@ -592,15 +640,52 @@ export function App() {
       settings.favoriteCwds?.[0] ||
       settings.allowedCwds?.[0] ||
       '/';
+    const draftSelections = configOptions.map((o) => ({
+      id: o.id,
+      value: String(o.currentValue ?? ''),
+      source: o.source,
+    }));
     try {
       const res = await client.conn.newSession({ cwd: targetCwd, mcpServers: [] });
       setSessionView('list');
       setActiveSessionId(res.sessionId);
-      setMessages([]);
       setUsage(null);
-      setConfigOptions(extractConfigOptions(res));
+
+      let latestOpts = extractConfigOptions(res);
+      // Apply any Model / Effort / Mode choices the user picked before the session existed
+      for (const sel of draftSelections) {
+        const cur = latestOpts.find((o) => o.id === sel.id);
+        if (!cur || !sel.value || String(cur.currentValue) === sel.value) continue;
+        try {
+          if (cur.source === 'legacyMode') {
+            await client.conn.setSessionMode({ sessionId: res.sessionId, modeId: sel.value });
+            latestOpts = latestOpts.map((o) => (o.id === sel.id ? { ...o, currentValue: sel.value } : o));
+          } else if (cur.source === 'legacyModel' && typeof (client.conn as any).unstable_setSessionModel === 'function') {
+            await (client.conn as any).unstable_setSessionModel({ sessionId: res.sessionId, modelId: sel.value });
+            latestOpts = latestOpts.map((o) => (o.id === sel.id ? { ...o, currentValue: sel.value } : o));
+          } else {
+            const setRes = await client.conn.setSessionConfigOption({
+              sessionId: res.sessionId,
+              configId: sel.id,
+              value: sel.value,
+            });
+            const updated = extractConfigOptions(setRes);
+            if (updated.length > 0) latestOpts = updated;
+          }
+        } catch {
+          // ignore stale cached value if agent no longer supports it
+        }
+      }
+
+      setConfigOptions(latestOpts);
+      if (activeProviderId) saveCachedConfigOptions(activeProviderId, latestOpts);
       setSessions((prev) => [
-        { sessionId: res.sessionId, cwd: targetCwd, title: '新对话', updatedAt: new Date().toISOString() },
+        {
+          sessionId: res.sessionId,
+          cwd: targetCwd,
+          title: initialTitle || '新对话',
+          updatedAt: new Date().toISOString(),
+        },
         ...prev.filter((s) => s.sessionId !== res.sessionId),
       ]);
       return res.sessionId;
@@ -627,11 +712,17 @@ export function App() {
         setMessages([]);
         const res = await client.conn.loadSession({ sessionId: s.sessionId, cwd: s.cwd, mcpServers: [] });
         const extracted = extractConfigOptions(res);
-        if (extracted.length > 0) setConfigOptions(extracted);
+        if (extracted.length > 0) {
+          setConfigOptions(extracted);
+          if (activeProviderId) saveCachedConfigOptions(activeProviderId, extracted);
+        }
       } else if (caps.sessionCapabilities?.resume) {
         const res = await client.conn.resumeSession({ sessionId: s.sessionId, cwd: s.cwd, mcpServers: [] });
         const extracted = extractConfigOptions(res);
-        if (extracted.length > 0) setConfigOptions(extracted);
+        if (extracted.length > 0) {
+          setConfigOptions(extracted);
+          if (activeProviderId) saveCachedConfigOptions(activeProviderId, extracted);
+        }
         setMessages(loadLocalHistory(activeProviderId, s.sessionId));
       } else {
         setMessages(loadLocalHistory(activeProviderId, s.sessionId));
@@ -824,7 +915,7 @@ export function App() {
 
     let sid = activeSessionId;
     if (!sid) {
-      sid = await handleNewSession();
+      sid = await createSessionOnAgent(text.replace(/\s+/g, ' ').slice(0, 28));
       if (!sid) return;
     }
 
@@ -886,20 +977,33 @@ export function App() {
     value: string,
     source?: ConfigOptionItem['source'],
   ) => {
+    // Draft mode (no active session yet): save selection locally & apply when first message is sent
+    if (!activeSessionId) {
+      setConfigOptions((prev) => {
+        const next = prev.map((opt) => (opt.id === configId ? { ...opt, currentValue: value } : opt));
+        if (activeProviderId) saveCachedConfigOptions(activeProviderId, next);
+        return next;
+      });
+      return;
+    }
     const client = clientRef.current;
-    if (!client?.conn || !activeSessionId) return;
+    if (!client?.conn) return;
     setConfigBusyId(configId);
     try {
       if (source === 'legacyMode') {
         await client.conn.setSessionMode({ sessionId: activeSessionId, modeId: value });
-        setConfigOptions((prev) =>
-          prev.map((opt) => (opt.id === configId ? { ...opt, currentValue: value } : opt)),
-        );
+        setConfigOptions((prev) => {
+          const next = prev.map((opt) => (opt.id === configId ? { ...opt, currentValue: value } : opt));
+          if (activeProviderId) saveCachedConfigOptions(activeProviderId, next);
+          return next;
+        });
       } else if (source === 'legacyModel' && typeof (client.conn as any).unstable_setSessionModel === 'function') {
         await (client.conn as any).unstable_setSessionModel({ sessionId: activeSessionId, modelId: value });
-        setConfigOptions((prev) =>
-          prev.map((opt) => (opt.id === configId ? { ...opt, currentValue: value } : opt)),
-        );
+        setConfigOptions((prev) => {
+          const next = prev.map((opt) => (opt.id === configId ? { ...opt, currentValue: value } : opt));
+          if (activeProviderId) saveCachedConfigOptions(activeProviderId, next);
+          return next;
+        });
       } else {
         const res = await client.conn.setSessionConfigOption({
           sessionId: activeSessionId,
@@ -909,10 +1013,13 @@ export function App() {
         const nextOpts = extractConfigOptions(res);
         if (nextOpts.length > 0) {
           setConfigOptions(nextOpts);
+          if (activeProviderId) saveCachedConfigOptions(activeProviderId, nextOpts);
         } else {
-          setConfigOptions((prev) =>
-            prev.map((opt) => (opt.id === configId ? { ...opt, currentValue: value } : opt)),
-          );
+          setConfigOptions((prev) => {
+            const next = prev.map((opt) => (opt.id === configId ? { ...opt, currentValue: value } : opt));
+            if (activeProviderId) saveCachedConfigOptions(activeProviderId, next);
+            return next;
+          });
         }
       }
     } catch (err) {
@@ -1046,7 +1153,7 @@ export function App() {
               <button
                 className="icon-btn"
                 disabled={connState !== 'connected' || streaming}
-                onClick={() => void handleNewSession()}
+                onClick={handleStartDraft}
                 title="新建会话"
               >
                 <SquarePen size={17} />
@@ -1084,7 +1191,7 @@ export function App() {
             <div className="sidebar-top">
               <button
                 className="brand-btn"
-                onClick={() => void handleNewSession()}
+                onClick={handleStartDraft}
                 title="新建会话"
               >
                 <span className="brand-mark">
@@ -1104,7 +1211,7 @@ export function App() {
             <button
               className="new-session-btn"
               disabled={connState !== 'connected' || streaming}
-              onClick={() => void handleNewSession()}
+              onClick={handleStartDraft}
             >
               <SquarePen size={15} />
               <span>新建会话</span>
@@ -1434,7 +1541,7 @@ export function App() {
           onPromptTextChange={setPromptText}
           onSend={() => void handleSend()}
           onCancel={() => void handleCancel()}
-          onNewSession={() => void handleNewSession()}
+          onNewSession={() => void createSessionOnAgent()}
           onSetConfigOption={(id, v, src) => void handleSetConfigOption(id, v, src)}
           onChangePermissionPolicy={(pol) => void handleChangePermissionPolicy(pol)}
           onResolvePermission={(optId) => pendingPerm?.resolve(optId)}
