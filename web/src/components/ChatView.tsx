@@ -405,7 +405,7 @@ export const ChatView: React.FC<Props> = ({
   const startWidthDrag = (side: 'left' | 'right') => (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
     const containerW = bodyRef.current?.clientWidth || window.innerWidth;
-    const maxW = Math.max(560, containerW - 48);
+    const maxW = Math.max(560, containerW - 120);
     const currentW =
       chatWidth === 'full'
         ? maxW
@@ -442,13 +442,13 @@ export const ChatView: React.FC<Props> = ({
   const widthStyle: React.CSSProperties | undefined =
     chatWidth === 'full'
       ? ({
-          '--chat-content-width': 'calc(100% - 64px)',
-          '--composer-max-width': 'calc(100% - 48px)',
+          '--chat-content-width': 'calc(100% - 120px)',
+          '--composer-max-width': 'calc(100% - 88px)',
         } as React.CSSProperties)
       : typeof chatWidth === 'number'
         ? ({
-            '--chat-content-width': `min(calc(100% - 64px), ${chatWidth}px)`,
-            '--composer-max-width': `min(calc(100% - 48px), ${chatWidth + 32}px)`,
+            '--chat-content-width': `min(calc(100% - 120px), ${chatWidth}px)`,
+            '--composer-max-width': `min(calc(100% - 88px), ${chatWidth + 32}px)`,
           } as React.CSSProperties)
         : undefined;
 

@@ -23,7 +23,7 @@
   --dur-slow: 280ms;
 
   --chat-content-width: clamp(680px, 68vw, 960px);
-  --composer-max-width: min(calc(100% - 24px), calc(var(--chat-content-width) + 32px));
+  --composer-max-width: min(calc(100% - 88px), calc(var(--chat-content-width) + 32px));
 }
 
 /* Light theme (dsh default) */
@@ -847,11 +847,13 @@ button {
 }
 
 .width-handle.left {
-  left: max(28px, calc(50% - var(--chat-content-width) / 2 - 26px));
+  left: max(30px, calc(50% - 2.5px - var(--composer-max-width) / 2 - 12px));
+  transform: translateX(-50%);
 }
 
 .width-handle.right {
-  right: max(10px, calc(50% - var(--chat-content-width) / 2 - 26px));
+  right: max(35px, calc(50% + 2.5px - var(--composer-max-width) / 2 - 12px));
+  transform: translateX(50%);
 }
 
 .width-handle::after {
