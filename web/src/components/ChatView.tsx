@@ -46,16 +46,16 @@ function getConfigLabel(opt: ConfigOptionItem): string {
   return opt.name || opt.id;
 }
 
-const EFFORT_LABELS: Record<string, { name: string; desc: string }> = {
-  off: { name: '关闭', desc: '不启用深度思考，响应最快' },
-  none: { name: '关闭', desc: '不启用深度思考，响应最快' },
-  low: { name: '低', desc: '轻量推理，响应更快' },
-  medium: { name: '中', desc: '平衡速度与推理深度' },
-  high: { name: '高', desc: '深入推理，适合复杂问题' },
-  xhigh: { name: '极高', desc: '超高深度推理，适合高难度任务' },
-  extra: { name: '极高', desc: '超高深度推理，适合高难度任务' },
-  max: { name: '最高', desc: '极限深度推理，适合最难问题' },
-  ultra: { name: '超级', desc: '最高深度推理并自动拆分任务' },
+const EFFORT_DESCS: Record<string, string> = {
+  off: '不启用深度思考，响应最快',
+  none: '不启用深度思考，响应最快',
+  low: '轻量推理，响应更快',
+  medium: '平衡速度与推理深度',
+  high: '深入推理，适合复杂问题',
+  xhigh: '超高深度推理，适合高难度任务',
+  extra: '超高深度推理，适合高难度任务',
+  max: '极限深度推理，适合最难问题',
+  ultra: '最高深度推理并自动拆分任务',
 };
 
 const MODE_LABELS: Record<string, { name: string; desc: string }> = {
@@ -88,10 +88,14 @@ function localizeChoice(opt: ConfigOptionItem, choice: ConfigSelectChoice): { na
   const valKey = choice.value.toLowerCase();
   const nameKey = choice.name.toLowerCase();
 
+  // 模型名与思考深度级别保持原样，仅补充中文说明提示
+  if (cat === 'model') {
+    return { name: choice.name, desc: choice.description || undefined };
+  }
   if (cat === 'thought_level' || cat === 'reasoning_effort' || cat.includes('effort')) {
-    const hit = EFFORT_LABELS[valKey] || EFFORT_LABELS[nameKey];
-    if (hit) return hit;
-  } else if (cat === 'mode') {
+    return { name: choice.name, desc: EFFORT_DESCS[valKey] || EFFORT_DESCS[nameKey] || choice.description || undefined };
+  }
+  if (cat === 'mode') {
     const hit = MODE_LABELS[valKey] || MODE_LABELS[nameKey];
     if (hit) return hit;
   } else if (cat === 'collaboration_mode') {
@@ -100,8 +104,6 @@ function localizeChoice(opt: ConfigOptionItem, choice: ConfigSelectChoice): { na
   } else if (cat === 'tools_mode') {
     const hit = TOOLS_MODE_LABELS[valKey];
     if (hit) return hit;
-  } else if (cat === 'model' && (valKey === 'auto' || nameKey === 'auto')) {
-    return { name: '自动选择', desc: '根据任务自动匹配最合适的模型' };
   }
   return { name: choice.name, desc: choice.description || undefined };
 }
