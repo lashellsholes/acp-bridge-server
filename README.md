@@ -1,6 +1,6 @@
 # web-acp-bridge
 
-极简的 **浏览器直连 + 纯 HTTP（POST + SSE）** ACP（Agent Client Protocol）远程客户端，用于通过 Chrome 直接调用远程 VPS 上**已经登录好的各类 ACP 服务**（**Devin / Codex / Cursor / DSH / OpenCode / 任意自定义 Provider**）。
+极简的 **浏览器直连 + 纯 HTTP（POST + SSE）** ACP（Agent Client Protocol）远程客户端，用于通过 Chrome 直接调用远程 VPS 上**已经登录好的各类 ACP 服务**（**Gemini / Devin / Codex / Cursor / DSH / OpenCode / 任意自定义 Provider**）。
 
 VPS 上运行一个单进程 Node.js 服务（仅监听 `127.0.0.1:8787`），同时提供 **Web UI（含 Provider 与全局设置管理）** 和 **纯 HTTP ↔ stdio ACP 桥接接口**；本机建一条 SSH 端口映射后，直接在 Chrome 标签页打开 **`http://127.0.0.1:8787`** 即可使用。
 
@@ -10,7 +10,7 @@ VPS 上运行一个单进程 Node.js 服务（仅监听 `127.0.0.1:8787`），�
 
 - **零插件直开**：不需要装任何 Chrome 扩展，Chrome 开一个 Tab 访问 `http://127.0.0.1:8787`。
 - **纯 HTTP（POST + SSE）**：无 WebSocket，兼容 `curl` 与 Chrome DevTools Network 直接排查。
-- **直接复用 VPS 已登录态**：子进程默认继承 VPS 用户的 `HOME` / `PATH` 等环境变量，免二次登录，直接驱动已登录好的 `devin acp`、`codex-acp`、`agent acp`（Cursor）、`dsh --profile acp`、`opencode acp`。
+- **直接复用 VPS 已登录态**：子进程默认继承 VPS 用户的 `HOME` / `PATH` 等环境变量，免二次登录，直接驱动已登录好的 `gemini --acp`、`devin acp`、`codex-acp`、`agent acp`（Cursor）、`dsh --profile acp`、`opencode acp`。
 - **Web 内置 Provider 与设置管理**：页面内直接**新增 / 编辑 / 删除 / 启用 / 探测测试**任意 ACP Provider（支持一键导入常见预设或手动填写自定义 `command` / `args` / `env` / `cwd` / MCP Servers），配置持久化在 VPS 端 `~/.config/web-acp-bridge/config.json`。
 - **零公网暴露**：VPS 仅监听 `127.0.0.1:8787`，全部流量走 OpenSSH 端口映射；支持 Bearer Token + 严格同源校验。
 
@@ -27,7 +27,7 @@ Chrome Tab: http://127.0.0.1:8787
 VPS 127.0.0.1:8787 (server/: 静态托管 + Provider 配置持久化 + HTTP↔stdio ACP 桥)
         │  NDJSON over stdio (继承 VPS 用户登录态)
         ▼
-devin acp | codex-acp | agent acp (Cursor) | dsh --profile acp | opencode acp | 自定义 Provider
+gemini --acp | devin acp | codex-acp | agent acp (Cursor) | dsh --profile acp | opencode acp | 自定义 Provider
 ```
 
 ## 仓库结构

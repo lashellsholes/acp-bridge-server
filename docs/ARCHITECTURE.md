@@ -1,6 +1,6 @@
 # `web-acp-bridge` 架构方案
 
-本文档定义 `web-acp-bridge` 的完整工程架构：**零 Chrome 插件、纯 HTTP（POST + SSE）、本机 SSH 端口映射直开 `http://127.0.0.1:8787`**，用于在浏览器中统一管理和调用远程 VPS 上**已经登录好的各类 ACP 服务**（**Devin / Codex / Cursor / DSH / OpenCode / 自定义 Provider**）。
+本文档定义 `web-acp-bridge` 的完整工程架构：**零 Chrome 插件、纯 HTTP（POST + SSE）、本机 SSH 端口映射直开 `http://127.0.0.1:8787`**，用于在浏览器中统一管理和调用远程 VPS 上**已经登录好的各类 ACP 服务**（**Gemini / Devin / Codex / Cursor / DSH / OpenCode / 自定义 Provider**）。
 
 ---
 
@@ -8,7 +8,7 @@
 
 1. **浏览器直开，零插件**：Chrome 新开 Tab 访问 `http://127.0.0.1:8787` 即可用（多台 VPS 映射到不同端口如 `8787` / `8788` 天然隔离）。
 2. **纯 HTTP（POST + SSE），无 WebSocket**：上行 `POST /api/providers/:id/rpc`（返回 `202`），下行 `GET /api/providers/:id/events`（SSE + `Last-Event-ID` 断线补帧）。
-3. **直接复用 VPS 已登录态**：Agent 子进程默认继承 VPS 当前用户的 `HOME` / `PATH` / `XDG_*` 环境（读取 `~/.devin`、`~/.codex`、`~/.cursor` 等已有登录凭证），页面无需重复登录。
+3. **直接复用 VPS 已登录态**：Agent 子进程默认继承 VPS 当前用户的 `HOME` / `PATH` / `XDG_*` 环境（读取 `~/.gemini`、`~/.devin`、`~/.codex`、`~/.cursor` 等已有登录凭证），页面无需重复登录。
 4. **Web UI 完整承载配置与 Provider 管理**：支持一键导入预设、手动新增/编辑/删除自定义 Provider、一键检测二进制与 ACP `initialize` 握手、管理工作区白名单和权限策略，配置持久化在 VPS 本地 JSON。
 5. **标准 ACP v1（`@agentclientprotocol/sdk`）**：前端直接用官方 `ClientSideConnection`，按 `initialize` 返回的能力动态适配各家 Agent 差异。
 
@@ -29,12 +29,14 @@ flowchart LR
         Cfg["~/.config/web-acp-bridge/config.json\n(Providers / Allowed CWDs / MCP / 权限策略)"]
         Srv <--> Cfg
         subgraph Agents["已登录的 ACP Agent 子进程 (stdio NDJSON)"]
+            Gemini["gemini --acp"]
             Devin["devin acp"]
             Codex["codex-acp"]
             Cursor["agent acp (Cursor)"]
             DSH["dsh --profile acp"]
             Custom["任意自定义 Provider"]
         end
+        Srv <-->|"stdin / stdout"| Gemini
         Srv <-->|"stdin / stdout"| Devin
         Srv <-->|"stdin / stdout"| Codex
         Srv <-->|"stdin / stdout"| Cursor
@@ -53,6 +55,7 @@ Web 设置页内置以下常见模板，同时自动探测 VPS 上对应二进�
 
 | Provider 预设 | 默认 `command` | 默认 `args` | VPS 登录前置条件（复用已有登录态） |
 |---|---|---|---|
+| **Gemini CLI** | `gemini` | `["--acp"]`（旧版可改为 `["--experimental-acp"]`） | 已在 VPS 完成 Google 账号 / Vertex AI / API Key 登录（读取 `~/.gemini`） |
 | **Devin** | `devin` | `["acp"]` | 已在 VPS 执行 `devin auth login` |
 | **Codex** | `codex-acp`（备选 `npx -y @zed-industries/codex-acp`） | `[]` | 已在 VPS 执行 `codex login`（读取 `~/.codex`） |
 | **Cursor** | `agent`（常见路径 `~/.local/bin/agent`） | `["acp"]` | 已在 VPS 完成 Cursor CLI 登录 |
@@ -104,6 +107,15 @@ Web UI 顶部固定提供 **「⚙️ 设置 / Providers」** 入口（独立设
   "permissionPolicy": "ask",
   "mcpPresets": [],
   "providers": [
+    {
+      "id": "gemini",
+      "name": "Gemini CLI",
+      "command": "gemini",
+      "args": ["--acp"],
+      "env": {},
+      "defaultCwd": "/home/yser/Projects",
+      "enabled": true
+    },
     {
       "id": "devin",
       "name": "Devin",
