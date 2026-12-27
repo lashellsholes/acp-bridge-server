@@ -1,46 +1,43 @@
 # browser-acp-client
 
-基于 Chrome 浏览器的 **ACP (Agent Client Protocol)** 远程客户端方案与仓库，用于通过浏览器安全连接并驱动运行在远程 VPS 上的 ACP Agent 服务（如 `dsh --profile acp`、`opencode acp` 等）。
+极简的 **Chrome 扩展独立 Tab + 纯 HTTP（POST + SSE）** ACP（Agent Client Protocol）远程客户端，通过本机 SSH 端口映射安全驱动远程 VPS 上的 ACP Agent 服务（如 `dsh --profile acp`、`opencode acp` 等）。
 
-> 当前阶段：**仓库初始化与架构方案定稿**。详细设计见 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)。
+> 详细设计见 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)。
 
-## 核心思路
+## 架构总览
 
-Chrome 浏览器无法直接拉起本地子进程或使用 `stdio` / `ssh` 管道，因此采用 **「薄 Bridge + 共享 ACP Core + Chrome UI」** 分层架构：
+- **无 WebSocket**：纯 HTTP（`POST /api/rpc` + `GET /api/events` SSE）。
+- **无 Side Panel / 无额外 Web 站点**：就是一个 Chrome MV3 扩展，点击工具栏图标打开一个独立的 Chrome Tab，连接参数全部在插件内配置并持久化在 `chrome.storage.local`。
+- **零公网暴露**：VPS 端 Bridge 只监听 `127.0.0.1:8787`，本机通过 `ssh -L` 端口映射直连。
 
 ```text
-Chrome (Web App / PWA / MV3 Side Panel)
-        │  wss:// (JSON-RPC 2.0 + Auth + Heartbeat + Seq Resume)
+Chrome 扩展独立 Tab (chrome-extension://<id>/index.html)
+        │  纯 HTTP (Bearer Token + CORS):
+        │  - POST http://127.0.0.1:8787/api/rpc    (上行 JSON-RPC 请求/审批回执)
+        │  - GET  http://127.0.0.1:8787/api/events (下行 SSE 流 + Last-Event-ID 补发)
         ▼
-VPS ACP Bridge (Node.js 24 + @agentclientprotocol/sdk + ws)
-        │  NDJSON over stdio (stdout 仅协议流，stderr 走诊断通道)
+本机 SSH 隧道: ssh -N -L 127.0.0.1:8787:127.0.0.1:8787 user@vps
         ▼
-ACP Agent Profiles: dsh --profile acp | opencode acp | 其他标准 ACP Agent
+VPS 127.0.0.1:8787 (packages/bridge: 极薄 Node.js 纯 HTTP 桥)
+        │  NDJSON over stdio (stdout 仅协议流，stderr 独立诊断事件)
+        ▼
+dsh --profile acp  |  opencode acp  |  其他标准 ACP Agent
 ```
 
-## 参考实现取舍
-
-- **Zed**（ACP 发起方 / 客户端标杆）：借鉴其**能力协商驱动 UI**、**细粒度权限审批弹窗**、**Tool Call / Thought / Diff 卡片化呈现**以及多 Agent 配置模型（类似 `agent_servers`）。
-- **OpenCode (`opencode acp`)**：借鉴其**按会话私有实例、零公网端口冲突**和**纯净 stdout NDJSON** 的运行约束。
-- **DeepSeek Harness (`dsh` `0.3.0-rc.2`)**：借鉴其基于 **`@agentclientprotocol/sdk`** 的标准 ACP v1 实践——**单连接多会话**、**每会话串行更新链**、**单会话单 prompt 槽位**、`session/list` / `session/resume` / `session/close` / `session/set_config_option`（动态下发 `model` / `reasoning_effort`）及**停稳式清理（quiescent close）**。
-
-## 规划目录结构
+## 仓库结构（仅 2 个包）
 
 ```text
 browser-acp-client/
 ├── docs/
-│   └── ARCHITECTURE.md       # 完整架构方案、协议差异矩阵与安全设计
+│   └── ARCHITECTURE.md       # 极简架构方案与协议约定
 ├── packages/
-│   ├── acp-core/             # 共享协议内核：WebSocket↔Stream 适配、状态机、事件归约器
-│   ├── bridge/               # VPS 端轻量 WebSocket ↔ stdio ACP 桥接服务
-│   ├── web/                  # Chrome Web App / PWA（V1 主形态）
-│   └── extension/            # Chrome MV3 Side Panel 扩展外壳（V2，复用 web & acp-core）
-├── package.json              # pnpm workspace（MVP 确认后初始化）
+│   ├── bridge/               # VPS 端极薄纯 HTTP ↔ stdio ACP 桥接服务
+│   └── extension/            # Chrome MV3 扩展（点击图标打开独立 Tab + 插件内置配置 + ACP UI）
 └── README.md
 ```
 
-## 分阶段路线图
+## 参考实现取舍
 
-- **Phase 1 — MVP 打通**：`bridge`（鉴权 + 进程托管 + `wss://`）+ `acp-core` + `web` 单会话聊天、流式输出、模型/思考强度切换、取消与权限审批。
-- **Phase 2 — 多会话与稳定性**：`session/list` / `session/resume` / `session/close`、多 Agent Profile 切换（`dsh` ↔ `opencode`）、断线重连与 `seq` 事件补发、工具调用/Thought/Diff 渲染与上下文用量条。
-- **Phase 3 — Chrome 深度集成**：MV3 Side Panel 侧边栏扩展、一键抓取当前标签页选区/DOM/控制台报错作为 `resource_link` 或文本上下文注入 `session/prompt`、桌面通知（等待权限审批 / 任务完成）。
+- **Zed**：能力协商驱动 UI、多 Agent Profile 配置（类 `agent_servers`）、`session/request_permission` 审批弹窗、Tool Call / Thought / Diff 渲染。
+- **OpenCode (`opencode acp`)**：原生 stdio ACP Server、纯 HTTP + SSE 交互范式、纯净 `stdout` NDJSON。
+- **DeepSeek Harness (`dsh` `0.3.0-rc.2`)**：基于 `@agentclientprotocol/sdk`，单连接多会话、每会话单 prompt 槽位 + 串行更新链、`session/list` / `session/resume` / `session/close` / `session/set_config_option`（`model` / `reasoning_effort`）及停稳式清理。
