@@ -68,7 +68,7 @@ export const BUILTIN_PRESETS: PresetTemplate[] = [
     id: 'codex',
     kind: 'stdio',
     name: 'Codex (codex-acp)',
-    description: 'Codex ACP 适配器（复用 ~/.codex 登录态；也可改用 npx -y @zed-industries/codex-acp）',
+    description: 'Codex 官方 ACP 适配器（npm i -g @agentclientprotocol/codex-acp，复用 ~/.codex 登录态）',
     config: {
       id: 'codex',
       kind: 'stdio',
