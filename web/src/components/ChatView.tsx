@@ -345,6 +345,7 @@ export const ChatView: React.FC<Props> = ({
   const [showToBottom, setShowToBottom] = useState(false);
   const [copiedId, setCopiedId] = useState<string>('');
   const [draggingSide, setDraggingSide] = useState<'left' | 'right' | null>(null);
+  const [handlePointerY, setHandlePointerY] = useState<number | null>(null);
   const [railLayout, setRailLayout] = useState<{
     leftHandle: number;
     rightHandle: number;
@@ -468,6 +469,15 @@ export const ChatView: React.FC<Props> = ({
     setTimeout(() => setFlashMsgId((cur) => (cur === item.anchorMsgId ? '' : cur)), 950);
   };
 
+  const updateHandlePointerY = useCallback((clientY: number) => {
+    const bodyEl = bodyRef.current;
+    if (!bodyEl) return;
+    const rect = bodyEl.getBoundingClientRect();
+    const railHeight = Math.max(60, rect.height - 120);
+    const localY = Math.max(30, Math.min(railHeight - 30, Math.round(clientY - rect.top)));
+    setHandlePointerY(localY);
+  }, []);
+
   const startWidthDrag = (side: 'left' | 'right') => (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
     const containerW = bodyRef.current?.clientWidth || window.innerWidth;
@@ -481,6 +491,7 @@ export const ChatView: React.FC<Props> = ({
 
     const startX = e.clientX;
     setDraggingSide(side);
+    updateHandlePointerY(e.clientY);
     document.body.style.userSelect = 'none';
     document.body.style.cursor = 'col-resize';
 
@@ -490,6 +501,7 @@ export const ChatView: React.FC<Props> = ({
     };
 
     const onMove = (ev: PointerEvent) => {
+      updateHandlePointerY(ev.clientY);
       onChatWidthChange(computeWidth(ev.clientX));
     };
     const onUp = (ev: PointerEvent) => {
@@ -750,17 +762,29 @@ export const ChatView: React.FC<Props> = ({
         <>
           <div
             className="width-handle left"
-            style={{ left: `${railLayout.leftHandle}px` }}
+            style={
+              {
+                left: `${railLayout.leftHandle}px`,
+                ...(handlePointerY !== null ? { '--handle-y': `${handlePointerY}px` } : {}),
+              } as React.CSSProperties
+            }
             data-visible={draggingSide !== null ? 'true' : undefined}
             title="拖动调整对话区域宽度（双击恢复自适应）"
+            onPointerMove={(e) => updateHandlePointerY(e.clientY)}
             onPointerDown={startWidthDrag('left')}
             onDoubleClick={() => onChatWidthChange(null)}
           />
           <div
             className="width-handle right"
-            style={{ left: `${railLayout.rightHandle}px` }}
+            style={
+              {
+                left: `${railLayout.rightHandle}px`,
+                ...(handlePointerY !== null ? { '--handle-y': `${handlePointerY}px` } : {}),
+              } as React.CSSProperties
+            }
             data-visible={draggingSide !== null ? 'true' : undefined}
             title="拖动调整对话区域宽度（双击恢复自适应）"
+            onPointerMove={(e) => updateHandlePointerY(e.clientY)}
             onPointerDown={startWidthDrag('right')}
             onDoubleClick={() => onChatWidthChange(null)}
           />

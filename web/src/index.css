@@ -841,28 +841,34 @@ button {
   z-index: 6;
   cursor: col-resize;
   touch-action: none;
-  display: flex;
-  align-items: center;
-  justify-content: center;
   transform: translateX(-50%);
 }
 
+/* Half-length (~58px) gradient glow bar that follows pointer Y smoothly */
 .width-handle::after {
   content: '';
-  width: 3px;
-  height: 76px;
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 2.5px;
+  transform: translateX(-50%);
   border-radius: 999px;
-  background: var(--scrollbar-thumb-hover);
+  background: linear-gradient(
+    to bottom,
+    transparent calc(var(--handle-y, 50%) - 29px),
+    var(--accent) calc(var(--handle-y, 50%) - 9px),
+    var(--accent) calc(var(--handle-y, 50%) + 9px),
+    transparent calc(var(--handle-y, 50%) + 29px)
+  );
   opacity: 0;
-  transition: opacity var(--dur-fast), background var(--dur-fast), height var(--dur-fast);
+  transition: opacity var(--dur-fast);
   pointer-events: none;
 }
 
 .width-handle:hover::after,
 .width-handle[data-visible='true']::after {
   opacity: 1;
-  background: var(--accent);
-  height: 116px;
 }
 
 .chat-scroll {
