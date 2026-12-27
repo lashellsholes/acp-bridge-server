@@ -1,4 +1,4 @@
-import { AppSettings, PresetTemplate, ProbeResult, PublicProvider } from './types';
+import { AppSettings, PresetTemplate, ProbeResult, PublicProvider, SessionStateRecord } from './types';
 
 const TOKEN_STORAGE_KEY = 'acp_bridge_token';
 
@@ -72,4 +72,46 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(body),
     }),
+  getSessionStates: (providerId: string) =>
+    apiFetch<{ states: Record<string, SessionStateRecord> }>(
+      `/api/providers/${encodeURIComponent(providerId)}/sessions/states`,
+    ),
+  archiveSession: (
+    providerId: string,
+    sessionId: string,
+    meta?: { title?: string; cwd?: string; updatedAt?: string },
+  ) =>
+    apiFetch<{ ok: boolean; state: SessionStateRecord; states: Record<string, SessionStateRecord> }>(
+      `/api/providers/${encodeURIComponent(providerId)}/sessions/${encodeURIComponent(sessionId)}/archive`,
+      { method: 'POST', body: JSON.stringify(meta || {}) },
+    ),
+  unarchiveSession: (providerId: string, sessionId: string) =>
+    apiFetch<{ ok: boolean; state: SessionStateRecord; states: Record<string, SessionStateRecord> }>(
+      `/api/providers/${encodeURIComponent(providerId)}/sessions/${encodeURIComponent(sessionId)}/unarchive`,
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
+  trashSession: (
+    providerId: string,
+    sessionId: string,
+    meta?: { title?: string; cwd?: string; updatedAt?: string },
+  ) =>
+    apiFetch<{ ok: boolean; state: SessionStateRecord; states: Record<string, SessionStateRecord> }>(
+      `/api/providers/${encodeURIComponent(providerId)}/sessions/${encodeURIComponent(sessionId)}/trash`,
+      { method: 'POST', body: JSON.stringify(meta || {}) },
+    ),
+  restoreSession: (providerId: string, sessionId: string) =>
+    apiFetch<{ ok: boolean; state: SessionStateRecord; states: Record<string, SessionStateRecord> }>(
+      `/api/providers/${encodeURIComponent(providerId)}/sessions/${encodeURIComponent(sessionId)}/restore`,
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
+  purgeSession: (providerId: string, sessionId: string) =>
+    apiFetch<{ ok: boolean; state: SessionStateRecord; states: Record<string, SessionStateRecord> }>(
+      `/api/providers/${encodeURIComponent(providerId)}/sessions/${encodeURIComponent(sessionId)}`,
+      { method: 'DELETE' },
+    ),
+  emptyTrash: (providerId: string) =>
+    apiFetch<{ ok: boolean; purgedCount: number; states: Record<string, SessionStateRecord> }>(
+      `/api/providers/${encodeURIComponent(providerId)}/sessions/empty-trash`,
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
 };

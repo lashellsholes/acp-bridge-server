@@ -1,5 +1,17 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Plus, RefreshCw, Server, Settings, Trash2 } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Archive,
+  ArchiveRestore,
+  ArrowLeft,
+  Eye,
+  EyeOff,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Server,
+  Settings,
+  Trash2,
+} from 'lucide-react';
 import { HttpAcpClient, tryAutoApprovePermission } from './acp-client';
 import { api, getSavedToken, saveToken } from './api';
 import { ChatView } from './components/ChatView';
@@ -14,6 +26,7 @@ import {
   PermissionPolicy,
   PresetTemplate,
   PublicProvider,
+  SessionStateRecord,
   SessionSummary,
   ToolCallItem,
 } from './types';
@@ -106,6 +119,9 @@ export function App() {
   const [agentTitle, setAgentTitle] = useState<string>('');
 
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const [sessionStates, setSessionStates] = useState<Record<string, SessionStateRecord>>({});
+  const [showArchived, setShowArchived] = useState<boolean>(false);
+  const [sessionView, setSessionView] = useState<'list' | 'trash'>('list');
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [cwdInput, setCwdInput] = useState<string>('');
   const [configOptions, setConfigOptions] = useState<ConfigOptionItem[]>([]);
@@ -332,6 +348,9 @@ export function App() {
       setActiveProviderId(providerId);
       setActiveSessionId(null);
       setSessions([]);
+      setSessionStates({});
+      setShowArchived(false);
+      setSessionView('list');
       setMessages([]);
       setConfigOptions([]);
       setUsage(null);
@@ -394,6 +413,16 @@ export function App() {
         );
         await loadMetadata();
         if (clientRef.current !== client) return;
+
+        // Load persisted archive/trash states for this provider
+        try {
+          const stRes = await api.getSessionStates(providerId);
+          if (clientRef.current === client) {
+            setSessionStates(stRes.states || {});
+          }
+        } catch {
+          // ignore
+        }
 
         // Try fetching persisted sessions if advertised by agent
         let existingSessions: SessionSummary[] = [];
@@ -467,6 +496,7 @@ export function App() {
       '/';
     try {
       const res = await client.conn.newSession({ cwd: targetCwd, mcpServers: [] });
+      setSessionView('list');
       setActiveSessionId(res.sessionId);
       setMessages([]);
       setUsage(null);
@@ -521,22 +551,173 @@ export function App() {
     }
   };
 
-  const handleCloseSession = async (e: React.MouseEvent, sessionId: string) => {
+  const handleArchiveSession = async (e: React.MouseEvent, s: SessionSummary) => {
     e.stopPropagation();
-    const client = clientRef.current;
+    if (!activeProviderId) return;
     try {
-      if ((client?.initResult?.agentCapabilities as any)?.sessionCapabilities?.close) {
-        await client?.conn?.closeSession({ sessionId });
+      const res = await api.archiveSession(activeProviderId, s.sessionId, {
+        title: s.title,
+        cwd: s.cwd,
+        updatedAt: s.updatedAt,
+      });
+      setSessionStates(res.states);
+      if (activeSessionId === s.sessionId && !showArchived) {
+        setActiveSessionId(null);
+        setMessages([]);
       }
-    } catch {
-      // ignore
-    }
-    setSessions((prev) => prev.filter((s) => s.sessionId !== sessionId));
-    if (activeSessionId === sessionId) {
-      setActiveSessionId(null);
-      setMessages([]);
+    } catch (err) {
+      setDiagEvents((prev) => [
+        ...prev,
+        { stream: 'lifecycle', text: `存档会话失败：${err instanceof Error ? err.message : String(err)}`, ts: Date.now() },
+      ]);
     }
   };
+
+  const handleUnarchiveSession = async (e: React.MouseEvent, s: SessionSummary) => {
+    e.stopPropagation();
+    if (!activeProviderId) return;
+    try {
+      const res = await api.unarchiveSession(activeProviderId, s.sessionId);
+      setSessionStates(res.states);
+    } catch (err) {
+      setDiagEvents((prev) => [
+        ...prev,
+        { stream: 'lifecycle', text: `取消存档失败：${err instanceof Error ? err.message : String(err)}`, ts: Date.now() },
+      ]);
+    }
+  };
+
+  const handleTrashSession = async (e: React.MouseEvent, s: SessionSummary) => {
+    e.stopPropagation();
+    if (!activeProviderId) return;
+    try {
+      const res = await api.trashSession(activeProviderId, s.sessionId, {
+        title: s.title,
+        cwd: s.cwd,
+        updatedAt: s.updatedAt,
+      });
+      setSessionStates(res.states);
+      if (activeSessionId === s.sessionId) {
+        setActiveSessionId(null);
+        setMessages([]);
+      }
+    } catch (err) {
+      setDiagEvents((prev) => [
+        ...prev,
+        { stream: 'lifecycle', text: `移入回收站失败：${err instanceof Error ? err.message : String(err)}`, ts: Date.now() },
+      ]);
+    }
+  };
+
+  const handleRestoreSession = async (e: React.MouseEvent, s: SessionSummary) => {
+    e.stopPropagation();
+    if (!activeProviderId) return;
+    try {
+      const res = await api.restoreSession(activeProviderId, s.sessionId);
+      setSessionStates(res.states);
+      setSessions((prev) => {
+        if (prev.some((x) => x.sessionId === s.sessionId)) return prev;
+        return [
+          {
+            sessionId: s.sessionId,
+            cwd: s.cwd || cwdInput || '/',
+            title: s.title || s.sessionId.slice(0, 12),
+            updatedAt: s.updatedAt,
+          },
+          ...prev,
+        ];
+      });
+    } catch (err) {
+      setDiagEvents((prev) => [
+        ...prev,
+        { stream: 'lifecycle', text: `恢复会话失败：${err instanceof Error ? err.message : String(err)}`, ts: Date.now() },
+      ]);
+    }
+  };
+
+  const handlePurgeSession = async (e: React.MouseEvent, s: SessionSummary) => {
+    e.stopPropagation();
+    if (!activeProviderId) return;
+    if (!window.confirm(`确定彻底删除会话“${s.title || s.sessionId.slice(0, 12)}”吗？彻底删除后将无法恢复。`)) {
+      return;
+    }
+    try {
+      const res = await api.purgeSession(activeProviderId, s.sessionId);
+      setSessionStates(res.states);
+      setSessions((prev) => prev.filter((x) => x.sessionId !== s.sessionId));
+      try {
+        localStorage.removeItem(historyStorageKey(activeProviderId, s.sessionId));
+      } catch {
+        // ignore
+      }
+      const client = clientRef.current;
+      if ((client?.initResult?.agentCapabilities as any)?.sessionCapabilities?.close) {
+        await client?.conn?.closeSession({ sessionId: s.sessionId }).catch(() => {});
+      }
+      if (activeSessionId === s.sessionId) {
+        setActiveSessionId(null);
+        setMessages([]);
+      }
+    } catch (err) {
+      setDiagEvents((prev) => [
+        ...prev,
+        { stream: 'lifecycle', text: `彻底删除失败：${err instanceof Error ? err.message : String(err)}`, ts: Date.now() },
+      ]);
+    }
+  };
+
+  const handleEmptyTrash = async () => {
+    if (!activeProviderId) return;
+    if (!window.confirm('确定清空回收站中的所有会话吗？此操作无法撤销。')) return;
+    try {
+      const res = await api.emptyTrash(activeProviderId);
+      setSessionStates(res.states);
+    } catch (err) {
+      setDiagEvents((prev) => [
+        ...prev,
+        { stream: 'lifecycle', text: `清空回收站失败：${err instanceof Error ? err.message : String(err)}`, ts: Date.now() },
+      ]);
+    }
+  };
+
+  const { activeSessions, archivedSessions, trashedSessions } = useMemo(() => {
+    const merged = new Map<string, SessionSummary>();
+    for (const s of sessions) {
+      const st = sessionStates[s.sessionId];
+      if (st?.status === 'purged') continue;
+      merged.set(s.sessionId, {
+        ...s,
+        title: s.title || st?.title || s.sessionId.slice(0, 12),
+        cwd: s.cwd || st?.cwd || '',
+        status: st?.status || 'active',
+        archivedAt: st?.archivedAt,
+        trashedAt: st?.trashedAt,
+      });
+    }
+    for (const st of Object.values(sessionStates)) {
+      if (st.status === 'purged') continue;
+      if (!merged.has(st.sessionId) && (st.status === 'archived' || st.status === 'trashed')) {
+        merged.set(st.sessionId, {
+          sessionId: st.sessionId,
+          cwd: st.cwd || cwdInput || '',
+          title: st.title || st.sessionId.slice(0, 12),
+          updatedAt: st.updatedAt,
+          status: st.status,
+          archivedAt: st.archivedAt,
+          trashedAt: st.trashedAt,
+        });
+      }
+    }
+    const active: SessionSummary[] = [];
+    const archived: SessionSummary[] = [];
+    const trashed: SessionSummary[] = [];
+    for (const item of merged.values()) {
+      if (item.status === 'archived') archived.push(item);
+      else if (item.status === 'trashed') trashed.push(item);
+      else active.push(item);
+    }
+    return { activeSessions: active, archivedSessions: archived, trashedSessions: trashed };
+  }, [sessions, sessionStates, cwdInput]);
 
   const handleSend = async () => {
     const client = clientRef.current;
@@ -832,35 +1013,165 @@ export function App() {
 
           <div className="session-panel">
             <div className="sidebar-label">
-              <span>会话列表 ({sessions.length})</span>
+              <span>
+                {sessionView === 'trash'
+                  ? `回收站 (${trashedSessions.length})`
+                  : `会话列表 (${activeSessions.length})`}
+              </span>
+              {sessionView === 'trash' && trashedSessions.length > 0 && (
+                <button
+                  className="btn btn-sm btn-danger"
+                  style={{ padding: '2px 6px', fontSize: 11 }}
+                  onClick={() => void handleEmptyTrash()}
+                >
+                  清空
+                </button>
+              )}
             </div>
-            <div className="session-list">
-              {sessions.length === 0 ? (
-                <div style={{ fontSize: 12, color: 'var(--muted)', padding: '6px 4px' }}>
-                  暂无会话，发送消息将自动新建。
-                </div>
-              ) : (
-                sessions.map((s) => (
-                  <div
-                    key={s.sessionId}
-                    className={`nav-item ${s.sessionId === activeSessionId ? 'active' : ''}`}
-                    style={{ cursor: 'pointer' }}
-                    onClick={() => void handleSelectSession(s)}
+
+            <div className="session-filter-bar">
+              {sessionView === 'list' ? (
+                <>
+                  <button
+                    className={`session-pill ${showArchived ? 'active' : ''}`}
+                    onClick={() => setShowArchived((v) => !v)}
+                    title={showArchived ? '点击隐藏已存档会话' : '点击显示已存档会话'}
                   >
-                    <div className="nav-item-main">
-                      <div className="nav-item-title">{s.title || s.sessionId.slice(0, 12)}</div>
-                      <div className="nav-item-sub mono">{s.cwd}</div>
-                    </div>
-                    <button
-                      className="btn btn-sm"
-                      style={{ padding: '2px 5px', border: 'none', background: 'transparent' }}
-                      title="关闭会话"
-                      onClick={(e) => void handleCloseSession(e, s.sessionId)}
-                    >
-                      <Trash2 size={12} />
-                    </button>
+                    {showArchived ? <EyeOff size={11} /> : <Eye size={11} />}
+                    <span>
+                      {showArchived ? '隐藏已存档' : '显示已存档'} ({archivedSessions.length})
+                    </span>
+                  </button>
+                  <button
+                    className="session-pill"
+                    onClick={() => setSessionView('trash')}
+                    title="打开回收站，可恢复已删除的会话"
+                  >
+                    <Trash2 size={11} />
+                    <span>回收站 ({trashedSessions.length})</span>
+                  </button>
+                </>
+              ) : (
+                <button
+                  className="session-pill active"
+                  style={{ width: '100%', justifyContent: 'center' }}
+                  onClick={() => setSessionView('list')}
+                >
+                  <ArrowLeft size={11} />
+                  <span>返回会话列表</span>
+                </button>
+              )}
+            </div>
+
+            <div className="session-list">
+              {sessionView === 'trash' ? (
+                trashedSessions.length === 0 ? (
+                  <div style={{ fontSize: 12, color: 'var(--muted)', padding: '8px 4px', lineHeight: 1.5 }}>
+                    回收站为空。只有先「存档」的会话才可以删除到回收站。
                   </div>
-                ))
+                ) : (
+                  trashedSessions.map((s) => (
+                    <div key={s.sessionId} className="nav-item session-trashed">
+                      <div className="nav-item-main">
+                        <div className="nav-item-title">{s.title || s.sessionId.slice(0, 12)}</div>
+                        <div className="nav-item-sub mono">{s.cwd}</div>
+                      </div>
+                      <div className="session-actions">
+                        <button
+                          className="icon-act ok"
+                          title="恢复会话到列表"
+                          onClick={(e) => void handleRestoreSession(e, s)}
+                        >
+                          <RotateCcw size={12} />
+                        </button>
+                        <button
+                          className="icon-act danger"
+                          title="彻底删除（不可恢复）"
+                          onClick={(e) => void handlePurgeSession(e, s)}
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
+                    </div>
+                  ))
+                )
+              ) : (
+                <>
+                  {activeSessions.length === 0 ? (
+                    <div style={{ fontSize: 12, color: 'var(--muted)', padding: '6px 4px' }}>
+                      暂无活跃会话，点击「新建会话」或直接发送消息。
+                    </div>
+                  ) : (
+                    activeSessions.map((s) => (
+                      <div
+                        key={s.sessionId}
+                        className={`nav-item ${s.sessionId === activeSessionId ? 'active' : ''}`}
+                        style={{ cursor: 'pointer' }}
+                        onClick={() => void handleSelectSession(s)}
+                      >
+                        <div className="nav-item-main">
+                          <div className="nav-item-title">{s.title || s.sessionId.slice(0, 12)}</div>
+                          <div className="nav-item-sub mono">{s.cwd}</div>
+                        </div>
+                        <div className="session-actions">
+                          <button
+                            className="icon-act"
+                            title="存档会话（存档后才可删除）"
+                            onClick={(e) => void handleArchiveSession(e, s)}
+                          >
+                            <Archive size={12} />
+                          </button>
+                        </div>
+                      </div>
+                    ))
+                  )}
+
+                  {showArchived && (
+                    <div className="archived-group">
+                      <div className="archived-divider">
+                        <span>已存档 ({archivedSessions.length})</span>
+                      </div>
+                      {archivedSessions.length === 0 ? (
+                        <div style={{ fontSize: 11.5, color: 'var(--muted)', padding: '4px 4px' }}>
+                          暂无已存档会话。
+                        </div>
+                      ) : (
+                        archivedSessions.map((s) => (
+                          <div
+                            key={s.sessionId}
+                            className={`nav-item session-archived ${s.sessionId === activeSessionId ? 'active' : ''}`}
+                            style={{ cursor: 'pointer' }}
+                            onClick={() => void handleSelectSession(s)}
+                          >
+                            <div className="nav-item-main">
+                              <div className="nav-item-title">
+                                <span className="mini-tag">存档</span>
+                                {s.title || s.sessionId.slice(0, 12)}
+                              </div>
+                              <div className="nav-item-sub mono">{s.cwd}</div>
+                            </div>
+                            <div className="session-actions">
+                              <button
+                                className="icon-act"
+                                title="取消存档（还原到活跃列表）"
+                                onClick={(e) => void handleUnarchiveSession(e, s)}
+                              >
+                                <ArchiveRestore size={12} />
+                              </button>
+                              <button
+                                className="icon-act danger"
+                                title="删除到回收站"
+                                onClick={(e) => void handleTrashSession(e, s)}
+                              >
+                                <Trash2 size={12} />
+                              </button>
+                            </div>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  )}
+                </>
               )}
             </div>
           </div>

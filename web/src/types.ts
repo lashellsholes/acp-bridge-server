@@ -116,11 +116,27 @@ export interface PendingPermission {
   resolve: (optionId: string | null) => void;
 }
 
+export type SessionLifecycleStatus = 'active' | 'archived' | 'trashed' | 'purged';
+
+export interface SessionStateRecord {
+  sessionId: string;
+  providerId: string;
+  status: SessionLifecycleStatus;
+  title?: string;
+  cwd?: string;
+  updatedAt?: string;
+  archivedAt?: string;
+  trashedAt?: string;
+}
+
 export interface SessionSummary {
   sessionId: string;
   cwd: string;
   title: string;
   updatedAt?: string;
+  status?: SessionLifecycleStatus;
+  archivedAt?: string;
+  trashedAt?: string;
 }
 
 export interface ConfigSelectChoice {

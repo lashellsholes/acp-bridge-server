@@ -4,6 +4,7 @@ import http, { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ProviderManager } from './manager.js';
+import { SessionStateStore } from './session-store.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -62,6 +63,7 @@ export interface HttpServerOptions {
 export function createBridgeHttpServer(manager: ProviderManager, opts: HttpServerOptions): http.Server {
   const startedAt = Date.now();
   const webDist = opts.webDistDir || path.resolve(__dirname, '../../web/dist');
+  const sessionStore = new SessionStateStore();
 
   const allowedOrigins = new Set<string>([
     `http://127.0.0.1:${opts.port}`,
@@ -215,6 +217,62 @@ export function createBridgeHttpServer(manager: ProviderManager, opts: HttpServe
         const models = await manager.fetchDirectApiModels(String(body.providerId || ''), body);
         sendJson(res, 200, { ok: true, models });
         return;
+      }
+
+      // Match /api/providers/:id/sessions/... (archive / trash / restore / purge)
+      const sm = pathname.match(/^\/api\/providers\/([^/]+)\/sessions\/([^/]+)(?:\/([^/]+))?$/);
+      if (sm) {
+        const providerId = decodeURIComponent(sm[1]);
+        const seg1 = decodeURIComponent(sm[2]);
+        const seg2 = sm[3] ? decodeURIComponent(sm[3]) : '';
+
+        if (seg1 === 'states' && !seg2 && method === 'GET') {
+          sendJson(res, 200, { states: sessionStore.getProviderStates(providerId) });
+          return;
+        }
+
+        if (seg1 === 'empty-trash' && !seg2 && method === 'POST') {
+          const purgedCount = sessionStore.emptyTrash(providerId);
+          sendJson(res, 200, {
+            ok: true,
+            purgedCount,
+            states: sessionStore.getProviderStates(providerId),
+          });
+          return;
+        }
+
+        const sessionId = seg1;
+        if (seg2 === 'archive' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const state = sessionStore.archive(providerId, sessionId, body);
+          sendJson(res, 200, { ok: true, state, states: sessionStore.getProviderStates(providerId) });
+          return;
+        }
+
+        if (seg2 === 'unarchive' && method === 'POST') {
+          const state = sessionStore.unarchive(providerId, sessionId);
+          sendJson(res, 200, { ok: true, state, states: sessionStore.getProviderStates(providerId) });
+          return;
+        }
+
+        if (seg2 === 'trash' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const state = sessionStore.trash(providerId, sessionId, body);
+          sendJson(res, 200, { ok: true, state, states: sessionStore.getProviderStates(providerId) });
+          return;
+        }
+
+        if (seg2 === 'restore' && method === 'POST') {
+          const state = sessionStore.restore(providerId, sessionId);
+          sendJson(res, 200, { ok: true, state, states: sessionStore.getProviderStates(providerId) });
+          return;
+        }
+
+        if (!seg2 && method === 'DELETE') {
+          const state = sessionStore.purge(providerId, sessionId);
+          sendJson(res, 200, { ok: true, state, states: sessionStore.getProviderStates(providerId) });
+          return;
+        }
       }
 
       // Match /api/providers/:id and sub-routes
