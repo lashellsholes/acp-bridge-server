@@ -1,33 +1,24 @@
 # web-acp-bridge
 
-极简的 **浏览器直连 + 纯 HTTP（POST + SSE）** ACP（Agent Client Protocol）远程客户端，用于通过 Chrome 直接调用远程 VPS 上**已经登录好的各类 ACP 服务**（**Gemini / Devin / Codex / Cursor / DSH / OpenCode / 任意自定义 Provider**）。
+极简的 **浏览器直连 + 纯 HTTP（POST + SSE）** ACP（Agent Client Protocol）双模平台，同时具备两类能力：
 
-VPS 上运行一个单进程 Node.js 服务（仅监听 `127.0.0.1:8787`），同时提供 **Web UI（含 Provider 与全局设置管理）** 和 **纯 HTTP ↔ stdio ACP 桥接接口**；本机建一条 SSH 端口映射后，直接在 Chrome 标签页打开 **`http://127.0.0.1:8787`** 即可使用。
+1. **ACP Bridge 模式（`kind: "stdio"`）**：通过 `stdio` 驱动远程 VPS 上**已经登录好的外部 ACP CLI 服务**（**Gemini CLI / Devin / Codex / Cursor / DSH / OpenCode / Claude Code / 自定义 CLI**），直接继承 VPS 登录态。
+2. **内置 ACP Server 模式（`kind: "direct-api"`）**：内置标准 ACP v1 Server（基于 `@agentclientprotocol/sdk` 的 `AgentSideConnection`），**直接调用你配置好的大模型 API 地址**（OpenAI 兼容 / Anthropic / Gemini），既可在 Web UI 里和外部 Agent 统一切换，也可作为独立 `stdio` ACP Server 被 Zed 等其他 ACP 客户端调用。
 
-> 详细架构与接口设计见 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)。
+VPS 上仅运行一个单进程 Node.js 服务（监听 `127.0.0.1:8787`），同时托管前端静态页、Provider/设置持久化与纯 HTTP ACP 通道；本机建一条 SSH 端口映射后，Chrome 直接开 Tab 访问 **`http://127.0.0.1:8787`** 即可。
 
-## 核心特性
+> 详细设计见 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)。
 
-- **零插件直开**：不需要装任何 Chrome 扩展，Chrome 开一个 Tab 访问 `http://127.0.0.1:8787`。
-- **纯 HTTP（POST + SSE）**：无 WebSocket，兼容 `curl` 与 Chrome DevTools Network 直接排查。
-- **直接复用 VPS 已登录态**：子进程默认继承 VPS 用户的 `HOME` / `PATH` 等环境变量，免二次登录，直接驱动已登录好的 `gemini --acp`、`devin acp`、`codex-acp`、`agent acp`（Cursor）、`dsh --profile acp`、`opencode acp`。
-- **Web 内置 Provider 与设置管理**：页面内直接**新增 / 编辑 / 删除 / 启用 / 探测测试**任意 ACP Provider（支持一键导入常见预设或手动填写自定义 `command` / `args` / `env` / `cwd` / MCP Servers），配置持久化在 VPS 端 `~/.config/web-acp-bridge/config.json`。
-- **零公网暴露**：VPS 仅监听 `127.0.0.1:8787`，全部流量走 OpenSSH 端口映射；支持 Bearer Token + 严格同源校验。
+## 统一双模架构
 
 ```text
-Chrome Tab: http://127.0.0.1:8787
-        │  同源纯 HTTP (Bearer Token):
-        │  - GET  /                              (Web UI: 对话 + 会话 + Provider 设置)
-        │  - CRUD /api/providers                 (手动增删改 Provider + 握手测试)
-        │  - POST /api/providers/:id/rpc         (JSON-RPC 请求 / 权限审批回执)
-        │  - GET  /api/providers/:id/events      (SSE 流 + Last-Event-ID 断线补帧)
-        ▼
-本机 SSH 隧道: ssh -N -L 127.0.0.1:8787:127.0.0.1:8787 user@vps
-        ▼
-VPS 127.0.0.1:8787 (server/: 静态托管 + Provider 配置持久化 + HTTP↔stdio ACP 桥)
-        │  NDJSON over stdio (继承 VPS 用户登录态)
-        ▼
-gemini --acp | devin acp | codex-acp | agent acp (Cursor) | dsh --profile acp | opencode acp | 自定义 Provider
+Chrome Tab: http://127.0.0.1:8787  (零插件 · 同源纯 HTTP: POST /rpc + GET /events SSE)
+        ▼  本机 SSH 隧道: ssh -N -L 127.0.0.1:8787:127.0.0.1:8787 user@vps
+VPS 127.0.0.1:8787 (server/: 静态 UI + Provider/Settings CRUD + 统一 ACP 调度层)
+        ├── [Mode A: stdio Bridge]  → gemini --acp | devin acp | codex-acp | agent acp | dsh --profile acp | opencode acp
+        └── [Mode B: Built-in ACP Server] → 直连配置好的 API 地址 (OpenAI-Compatible / Anthropic / Gemini)
+                                            ├── 纯对话模式 (chat-only)
+                                            └── 内置 Coding Tool Loop (读写/搜索/Shell + 标准 ACP 权限审批)
 ```
 
 ## 仓库结构
@@ -35,8 +26,8 @@ gemini --acp | devin acp | codex-acp | agent acp (Cursor) | dsh --profile acp | 
 ```text
 web-acp-bridge/
 ├── docs/
-│   └── ARCHITECTURE.md       # 架构方案、Provider 预设表、Settings 与 HTTP/SSE 约定
-├── server/                   # VPS 端单进程 HTTP 服务（静态托管 + Provider CRUD + ACP 桥）
-├── web/                      # 前端 UI（React + Vite + @agentclientprotocol/sdk）
+│   └── ARCHITECTURE.md       # 双模架构方案、Provider 模型、内置 ACP Server 与 HTTP/SSE 约定
+├── server/                   # VPS 单进程 HTTP 服务 + stdio Bridge + 内置 Direct-API ACP Server
+├── web/                      # 前端 UI（对话 / 会话 / 权限审批 / Provider 与 API 设置中心）
 └── README.md
 ```
