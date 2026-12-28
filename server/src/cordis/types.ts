@@ -2,10 +2,12 @@ import type { Context, EffectMeta, Plugin } from '@deepseek-ai/cordis';
 import type { DiagEvent, DirectApiProvider } from '../types.js';
 import type { SessionStateRecord } from '../session-store.js';
 import type { AcpService } from './acp-service.js';
+import type { ContextService } from './context-service.js';
 import type { LlmService } from './llm-service.js';
 import type { PluginHostService } from './plugin-host.js';
 import type { ProvidersService } from './providers-service.js';
 import type { SessionsService } from './sessions-service.js';
+import type { SubagentsService } from './subagents-service.js';
 import type { ToolsService } from './tools-service.js';
 
 export type Awaitable<T> = T | PromiseLike<T>;
@@ -116,6 +118,122 @@ export interface ContextAssembleResult {
   systemPrompt: string;
   messages: LlmMessage[];
   tools: LlmToolDefinition[];
+  compacted?: boolean;
+  compactionSummary?: string;
+}
+
+export interface PromptSectionDefinition {
+  id: string;
+  title: string;
+  priority: number;
+  scope?: 'direct-api' | 'all';
+  resolve(req: {
+    providerId: string;
+    providerKind: 'stdio' | 'direct-api';
+    sessionId: string;
+    cwd: string;
+    model?: string;
+  }): Awaitable<string | null | undefined>;
+}
+
+export interface SessionContextStats {
+  providerId: string;
+  sessionId: string;
+  mode: 'direct-api' | 'stdio';
+  model?: string;
+  contextWindow: number;
+  estimatedTokens: number;
+  reportedUsedTokens?: number;
+  usageRatio: number;
+  messageCount: number;
+  toolResultCount: number;
+  spilledCount: number;
+  compactionCount: number;
+  activeSections: string[];
+  lastCompactedAt?: string;
+  canCompact: boolean;
+}
+
+export interface CompactSessionResult {
+  ok: boolean;
+  compacted: boolean;
+  reason?: string;
+  beforeMessages: number;
+  afterMessages: number;
+  beforeTokens: number;
+  afterTokens: number;
+  summary: string;
+}
+
+export interface HandoffTurnInput {
+  role: 'user' | 'assistant' | 'system';
+  text: string;
+}
+
+export interface HandoffBuildRequest {
+  sourceProviderId: string;
+  sourceSessionId?: string;
+  targetProviderId?: string;
+  cwd?: string;
+  goal?: string;
+  turns?: HandoffTurnInput[];
+  maxChars?: number;
+}
+
+export interface HandoffBuildResult {
+  sourceProviderId: string;
+  sourceSessionId?: string;
+  targetProviderId?: string;
+  turnCount: number;
+  estimatedTokens: number;
+  promptText: string;
+  summaryPreview: string;
+}
+
+export type SubagentRunStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+
+export interface SubagentRunRecord {
+  id: string;
+  role: string;
+  task: string;
+  providerId: string;
+  providerKind: 'stdio' | 'direct-api';
+  model?: string;
+  cwd: string;
+  parentProviderId?: string;
+  parentSessionId?: string;
+  readonly: boolean;
+  status: SubagentRunStatus;
+  output: string;
+  thought: string;
+  toolCalls: Array<{ name: string; status: string }>;
+  usage?: LlmUsage;
+  error?: string | null;
+  createdAt: string;
+  startedAt?: string | null;
+  finishedAt?: string | null;
+  durationMs?: number | null;
+}
+
+export interface SubagentSpawnRequest {
+  role?: string;
+  task: string;
+  providerId?: string;
+  model?: string;
+  cwd?: string;
+  parentProviderId?: string;
+  parentSessionId?: string;
+  readonly?: boolean;
+  maxSteps?: number;
+  timeoutMs?: number;
+}
+
+export interface SubagentOrchestratorOptions {
+  maxConcurrent: number;
+  defaultTimeoutMs: number;
+  allowExternalCliSubagents: boolean;
+  defaultReadonly: boolean;
+  maxDirectSteps: number;
 }
 
 export interface ToolExecutionContext {
@@ -210,8 +328,10 @@ declare module '@deepseek-ai/cordis' {
     acp: AcpService;
     llm: LlmService;
     tools: ToolsService;
+    context: ContextService;
     providers: ProvidersService;
     sessions: SessionsService;
+    subagents: SubagentsService;
     plugins: PluginHostService;
   }
 
@@ -300,6 +420,23 @@ declare module '@deepseek-ai/cordis' {
      * @mode emit
      */
     'plugins/updated'(pluginId: string): void;
+
+    /**
+     * Emit: notified whenever a session's context is compacted (auto or manual).
+     * @mode emit
+     */
+    'context/compacted'(info: {
+      providerId: string;
+      sessionId: string;
+      trigger: 'auto' | 'manual';
+      result: CompactSessionResult;
+    }): void;
+
+    /**
+     * Emit: notified whenever a subagent run changes status or streams progress.
+     * @mode emit
+     */
+    'subagent/updated'(run: SubagentRunRecord): void;
   }
 }
 

@@ -613,6 +613,8 @@ export function apply(ctx, config = {}) {
       { name: 'sessions', description: '会话存档与回收站生命周期服务' },
       { name: 'llm', description: `直连 LLM 协议适配接缝（已注册：${this.ctx.llm.listAdapters().map((a) => a.format).join(', ')}）` },
       { name: 'tools', description: `直连工具注册表与三段式执行流水线（当前工具数：${this.ctx.tools.listNames().length}）` },
+      { name: 'context', description: `上下文控制服务（Token 计量、分段装配、超长落盘 Spill、Compaction 压缩与跨服务 Handoff；当前片段数：${this.ctx.context.listSections().length}）` },
+      { name: 'subagents', description: `统一子代理编排服务（同时支持内置直连子代理与外部 ACP CLI 并行调度；最大并发：${this.ctx.subagents.getOptions().maxConcurrent}）` },
       { name: 'plugins', description: 'Cordis 插件宿主与本地模块热重载服务' },
     ];
   }

@@ -105,6 +105,23 @@ node server/dist/cli.js --stdio-proxy --url http://127.0.0.1:8787 --provider <pr
 }
 ```
 
+## Cordis 插件与 Harness 体系（全栈 MIT，零重型 SDK）
+
+内核基于 `@deepseek-ai/cordis` 构建，提供 8 个核心接缝服务（`ctx.acp`、`ctx.providers`、`ctx.sessions`、`ctx.llm`、`ctx.tools`、`ctx.context`、`ctx.subagents`、`ctx.plugins`）与 8 个可热插拔内置插件：
+
+1. **插件底座与观测/安全（阶段 1）**
+   - `builtin:coding-tools`：为直连服务端注册可逆的工作区文件读写、搜索、Shell 工具集。
+   - `builtin:audit-logger`：跨所有代理记录 RPC、审批与工具调用耗时（支持实时查看与 JSONL 落盘）。
+   - `builtin:permission-guard`：拦截高危 Shell 命令与敏感路径写入。
+   - `builtin:prompt-prefix`：跨代理（`agy`/`codex`/`dsh`/直连）统一注入全局指令前缀。
+   - 支持本地插件目录 `~/.config/acp-bridge-server/plugins/*.mjs` 热扫描、一键生成示例模板与热重载。
+2. **上下文控制套件（阶段 2）**
+   - `builtin:context-assembler`：分段装配运行时环境与工作区规则文件（`AGENTS.md` / `CLAUDE.md` / `.acp-rules.md` / `MEMORY.md`）。
+   - `builtin:tool-output-pruner`：超长工具输出自动裁剪并完整落盘至 `~/.config/acp-bridge-server/spills/`，同时折叠早期冗余工具结果。
+   - `builtin:context-compactor`：达到窗口阈值自动摘要压缩，并支持直连会话 `/compact` 命令及顶部 **「上下文 / 交接」** 一键手动压缩与**跨服务会话交接（Handoff）**。
+3. **统一子代理调度（阶段 3）**
+   - `builtin:subagent-orchestrator`：注册 `spawn_subagent` / `wait_subagent` / `list_subagents` / `cancel_subagent` 工具，同时支持**内置直连隔离代理**与**外部已登录 ACP CLI（`agy` / `codex` / `dsh`）**并行派发；顶部 **「子代理」** 面板通过纯 HTTP SSE 实时推送进度并支持一键引用结果到主对话。
+
 ## 仓库结构
 
 ```text

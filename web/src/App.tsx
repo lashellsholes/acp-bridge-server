@@ -3,6 +3,8 @@ import {
   Archive,
   ArchiveRestore,
   ArrowLeft,
+  ArrowRightLeft,
+  Bot,
   Eye,
   EyeOff,
   FolderOpen,
@@ -25,7 +27,9 @@ import { HttpAcpClient, tryAutoApprovePermission } from './acp-client';
 import { api, getSavedToken, saveToken } from './api';
 import { ChatView } from './components/ChatView';
 import { DiagnosticsDrawer } from './components/DiagnosticsDrawer';
+import { HandoffModal } from './components/HandoffModal';
 import { SettingsModal, SettingsTabKey } from './components/SettingsModal';
+import { SubagentsDrawer } from './components/SubagentsDrawer';
 import {
   AppSettings,
   ChatTurnItem,
@@ -235,6 +239,9 @@ export function App() {
 
   const [diagOpen, setDiagOpen] = useState<boolean>(false);
   const [diagEvents, setDiagEvents] = useState<DiagEvent[]>([]);
+  const [handoffOpen, setHandoffOpen] = useState<boolean>(false);
+  const [subagentsOpen, setSubagentsOpen] = useState<boolean>(false);
+  const [runningSubagents, setRunningSubagents] = useState<number>(0);
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTabKey>('providers');
   const openSettings = (tab: SettingsTabKey = 'providers') => {
@@ -1519,6 +1526,22 @@ export function App() {
             )}
             <button
               className="header-util-btn"
+              onClick={() => setHandoffOpen(true)}
+              title="查看上下文占用、压缩直连上下文或跨服务会话交接"
+            >
+              <ArrowRightLeft size={13} />
+              <span>上下文 / 交接</span>
+            </button>
+            <button
+              className="header-util-btn"
+              onClick={() => setSubagentsOpen(true)}
+              title="打开统一子代理调度中心（支持多代理并行派发）"
+            >
+              <Bot size={13} />
+              <span>子代理{runningSubagents > 0 ? ` (${runningSubagents})` : ''}</span>
+            </button>
+            <button
+              className="header-util-btn"
               onClick={() => updateChatWidth(chatWidth === 'full' ? null : 'full')}
               title={chatWidth === 'full' ? '切换为标准居中宽度（也可拖动左右边缘自由调节）' : '展开为全宽模式（也可拖动左右边缘自由调节）'}
             >
@@ -1574,6 +1597,47 @@ export function App() {
           onClose={() => setDiagOpen(false)}
         />
       </main>
+
+      <HandoffModal
+        open={handoffOpen}
+        onClose={() => setHandoffOpen(false)}
+        sourceProviderId={activeProviderId}
+        sourceSessionId={activeSessionId || ''}
+        cwd={cwdInput}
+        messages={messages}
+        providers={providers}
+        onApplyHandoff={(targetId, text) => {
+          if (targetId && targetId !== activeProviderId) {
+            void connectProvider(targetId);
+          } else {
+            handleStartDraft();
+          }
+          setPromptText(text);
+        }}
+        onCompactedNotice={(res) => {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: `sys_compact_${Date.now()}`,
+              role: 'system',
+              text: `上下文已压缩：消息 ${res.beforeMessages} → ${res.afterMessages} 条（~${res.beforeTokens} → ~${res.afterTokens} tokens）`,
+              ts: Date.now(),
+            },
+          ]);
+        }}
+      />
+
+      <SubagentsDrawer
+        open={subagentsOpen}
+        onClose={() => setSubagentsOpen(false)}
+        defaultCwd={cwdInput}
+        activeProviderId={activeProviderId}
+        activeSessionId={activeSessionId || ''}
+        onRunningCountChange={setRunningSubagents}
+        onInsertOutput={(text) => {
+          setPromptText((prev) => (prev.trim() ? `${prev}\n\n${text}` : text));
+        }}
+      />
 
       <SettingsModal
         open={settingsOpen}

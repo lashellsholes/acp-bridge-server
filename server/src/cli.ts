@@ -227,6 +227,7 @@ Usage:
   const shutdown = async (sig: string) => {
     console.log(`\nReceived ${sig}, shutting down gracefully...`);
     server.close();
+    server.closeAllConnections?.();
     await kernel.dispose();
     process.exit(0);
   };

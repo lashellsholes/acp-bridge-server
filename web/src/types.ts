@@ -231,3 +231,95 @@ export interface AuditLogEntry {
   status?: 'ok' | 'blocked' | 'error';
   durationMs?: number;
 }
+
+export interface SessionContextStats {
+  providerId: string;
+  sessionId: string;
+  mode: 'direct-api' | 'stdio';
+  model?: string;
+  contextWindow: number;
+  estimatedTokens: number;
+  reportedUsedTokens?: number;
+  usageRatio: number;
+  messageCount: number;
+  toolResultCount: number;
+  spilledCount: number;
+  compactionCount: number;
+  activeSections: string[];
+  lastCompactedAt?: string;
+  canCompact: boolean;
+}
+
+export interface CompactSessionResult {
+  ok: boolean;
+  compacted: boolean;
+  reason?: string;
+  beforeMessages: number;
+  afterMessages: number;
+  beforeTokens: number;
+  afterTokens: number;
+  summary: string;
+}
+
+export interface HandoffBuildResult {
+  sourceProviderId: string;
+  sourceSessionId?: string;
+  targetProviderId?: string;
+  turnCount: number;
+  estimatedTokens: number;
+  promptText: string;
+  summaryPreview: string;
+}
+
+export type SubagentRunStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+
+export interface SubagentRunRecord {
+  id: string;
+  role: string;
+  task: string;
+  providerId: string;
+  providerKind: 'stdio' | 'direct-api';
+  model?: string;
+  cwd: string;
+  parentProviderId?: string;
+  parentSessionId?: string;
+  readonly: boolean;
+  status: SubagentRunStatus;
+  output: string;
+  thought: string;
+  toolCalls: Array<{ name: string; status: string }>;
+  usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number };
+  error?: string | null;
+  createdAt: string;
+  startedAt?: string | null;
+  finishedAt?: string | null;
+  durationMs?: number | null;
+}
+
+export interface SubagentTargetProvider {
+  id: string;
+  name: string;
+  kind: 'stdio' | 'direct-api';
+  defaultModel?: string;
+  models: string[];
+}
+
+export interface SubagentOrchestratorOptions {
+  maxConcurrent: number;
+  defaultTimeoutMs: number;
+  allowExternalCliSubagents: boolean;
+  defaultReadonly: boolean;
+  maxDirectSteps: number;
+}
+
+export interface SubagentSpawnInput {
+  role?: string;
+  task: string;
+  providerId?: string;
+  model?: string;
+  cwd?: string;
+  parentProviderId?: string;
+  parentSessionId?: string;
+  readonly?: boolean;
+  timeoutMs?: number;
+}

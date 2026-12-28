@@ -158,14 +158,18 @@ export function createBridgeHttpServer(manager: ProviderManager, opts: HttpServe
         const activePlugins = cordisCtx
           ? cordisCtx.plugins.listPublicPlugins().filter((p) => p.state === 'active').length
           : 0;
+        const runningSubagents = cordisCtx
+          ? cordisCtx.subagents.list(50).filter((r) => r.status === 'running' || r.status === 'queued').length
+          : 0;
         sendJson(res, 200, {
           ok: true,
           name: 'acp-bridge-server',
-          version: '0.2.0',
+          version: '0.3.0',
           uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
           port: opts.port,
           host: opts.host,
           activePlugins,
+          runningSubagents,
         });
         return;
       }
@@ -224,6 +228,178 @@ export function createBridgeHttpServer(manager: ProviderManager, opts: HttpServe
         const body = await readJsonBody(req);
         const models = await manager.fetchDirectApiModels(String(body.providerId || ''), body);
         sendJson(res, 200, { ok: true, models });
+        return;
+      }
+
+      // Subagent Orchestrator API (HTTP + SSE)
+      if (pathname === '/api/subagents' && method === 'GET') {
+        if (!cordisCtx) {
+          sendJson(res, 503, { error: 'Cordis 子代理服务未初始化' });
+          return;
+        }
+        const limit = Number(urlObj.searchParams.get('limit') || 50);
+        sendJson(res, 200, {
+          ok: true,
+          runs: cordisCtx.subagents.list(Number.isFinite(limit) ? limit : 50),
+          options: cordisCtx.subagents.getOptions(),
+          targets: cordisCtx.subagents.listTargetProviders(),
+        });
+        return;
+      }
+
+      if (pathname === '/api/subagents/spawn' && method === 'POST') {
+        if (!cordisCtx) {
+          sendJson(res, 503, { error: 'Cordis 子代理服务未初始化' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        if (Array.isArray(body.tasks)) {
+          const runs = cordisCtx.subagents.spawnBatch(body.tasks);
+          sendJson(res, 201, { ok: true, runs });
+        } else {
+          const run = cordisCtx.subagents.spawn(body);
+          sendJson(res, 201, { ok: true, run, runs: [run] });
+        }
+        return;
+      }
+
+      if (pathname === '/api/subagents/clear' && method === 'POST') {
+        if (!cordisCtx) {
+          sendJson(res, 503, { error: 'Cordis 子代理服务未初始化' });
+          return;
+        }
+        const cleared = cordisCtx.subagents.clearFinished();
+        sendJson(res, 200, { ok: true, cleared, runs: cordisCtx.subagents.list(50) });
+        return;
+      }
+
+      if (pathname === '/api/subagents/events' && method === 'GET') {
+        if (!cordisCtx) {
+          sendJson(res, 503, { error: 'Cordis 子代理服务未初始化' });
+          return;
+        }
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          Connection: 'keep-alive',
+          'X-Accel-Buffering': 'no',
+        });
+        const writeEvent = (eventName: string, data: unknown) => {
+          if (res.writableEnded || res.destroyed) return;
+          res.write(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`);
+        };
+        const unsub = cordisCtx.subagents.subscribe((run) => {
+          writeEvent('subagent', run);
+        });
+        writeEvent('snapshot', {
+          runs: cordisCtx.subagents.list(50),
+          options: cordisCtx.subagents.getOptions(),
+          targets: cordisCtx.subagents.listTargetProviders(),
+        });
+        res.flushHeaders?.();
+        const keepAlive = setInterval(() => {
+          if (!res.writableEnded && !res.destroyed) {
+            res.write(`: keepalive ${Date.now()}\n\n`);
+          }
+        }, 15000);
+        const cleanup = () => {
+          clearInterval(keepAlive);
+          unsub();
+        };
+        req.on('close', cleanup);
+        req.on('error', cleanup);
+        return;
+      }
+
+      const subM = pathname.match(/^\/api\/subagents\/([^/]+)(?:\/([^/]+))?$/);
+      if (subM) {
+        if (!cordisCtx) {
+          sendJson(res, 503, { error: 'Cordis 子代理服务未初始化' });
+          return;
+        }
+        const runId = decodeURIComponent(subM[1]);
+        const subAct = subM[2] || '';
+        if (!subAct && method === 'GET') {
+          const run = cordisCtx.subagents.get(runId);
+          if (!run) {
+            sendJson(res, 404, { error: `子代理任务 "${runId}" 不存在` });
+            return;
+          }
+          sendJson(res, 200, { ok: true, run });
+          return;
+        }
+        if (subAct === 'cancel' && method === 'POST') {
+          const run = cordisCtx.subagents.cancel(runId);
+          sendJson(res, 200, { ok: true, run });
+          return;
+        }
+        if (!subAct && method === 'DELETE') {
+          cordisCtx.subagents.remove(runId);
+          sendJson(res, 200, { ok: true, runs: cordisCtx.subagents.list(50) });
+          return;
+        }
+      }
+
+      // Context Harness API (stats, manual compact, cross-provider handoff)
+      if (pathname === '/api/context/stats' && method === 'GET') {
+        if (!cordisCtx) {
+          sendJson(res, 503, { error: 'Cordis 上下文服务未初始化' });
+          return;
+        }
+        const providerId = urlObj.searchParams.get('providerId') || '';
+        const sessionId = urlObj.searchParams.get('sessionId') || '';
+        if (!providerId || !sessionId) {
+          sendJson(res, 400, { error: '请提供 providerId 与 sessionId 参数' });
+          return;
+        }
+        const stats = cordisCtx.context.getSessionStats(providerId, sessionId);
+        sendJson(res, 200, { ok: true, stats });
+        return;
+      }
+
+      if (pathname === '/api/context/compact' && method === 'POST') {
+        if (!cordisCtx) {
+          sendJson(res, 503, { error: 'Cordis 上下文服务未初始化' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const providerId = String(body.providerId || '').trim();
+        const sessionId = String(body.sessionId || '').trim();
+        if (!providerId || !sessionId) {
+          sendJson(res, 400, { error: '请提供 providerId 与 sessionId' });
+          return;
+        }
+        const result = await cordisCtx.context.compactDirectSession(providerId, sessionId, {
+          focus: body.focus ? String(body.focus) : undefined,
+          trigger: 'manual',
+          keepRecentMessages: typeof body.keepRecentMessages === 'number' ? body.keepRecentMessages : undefined,
+        });
+        const stats = cordisCtx.context.getSessionStats(providerId, sessionId);
+        sendJson(res, 200, { ok: true, result, stats });
+        return;
+      }
+
+      if (pathname === '/api/context/handoff' && method === 'POST') {
+        if (!cordisCtx) {
+          sendJson(res, 503, { error: 'Cordis 上下文服务未初始化' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const sourceProviderId = String(body.sourceProviderId || '').trim();
+        if (!sourceProviderId) {
+          sendJson(res, 400, { error: '请提供 sourceProviderId' });
+          return;
+        }
+        const handoff = cordisCtx.context.buildHandoff({
+          sourceProviderId,
+          sourceSessionId: body.sourceSessionId ? String(body.sourceSessionId) : undefined,
+          targetProviderId: body.targetProviderId ? String(body.targetProviderId) : undefined,
+          cwd: body.cwd ? String(body.cwd) : undefined,
+          goal: body.goal ? String(body.goal) : undefined,
+          turns: Array.isArray(body.turns) ? body.turns : undefined,
+          maxChars: typeof body.maxChars === 'number' ? body.maxChars : undefined,
+        });
+        sendJson(res, 200, { ok: true, handoff });
         return;
       }
 

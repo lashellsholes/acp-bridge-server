@@ -21,6 +21,8 @@ export const PLUGINS_DIR =
   process.env.ACP_PLUGINS_DIR || path.join(CONFIG_DIR, 'plugins');
 export const PLUGINS_CONFIG_PATH =
   process.env.ACP_PLUGINS_CONFIG_PATH || path.join(CONFIG_DIR, 'plugins.json');
+export const SPILLS_DIR =
+  process.env.ACP_SPILLS_DIR || path.join(CONFIG_DIR, 'spills');
 
 export const BUILTIN_PRESETS: PresetTemplate[] = [
   {

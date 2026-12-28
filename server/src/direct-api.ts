@@ -30,10 +30,14 @@ import {
 import { Context } from '@deepseek-ai/cordis';
 import { resolveDirectApiKey, validateAllowedCwd } from './config.js';
 import { AcpService } from './cordis/acp-service.js';
+import { ContextService } from './cordis/context-service.js';
 import { LlmService } from './cordis/llm-service.js';
 import { ToolsService } from './cordis/tools-service.js';
 import type { LlmMessage, LlmToolCall, LlmUsage } from './cordis/types.js';
 import * as codingToolsPlugin from './plugins/coding-tools.js';
+import * as contextAssemblerPlugin from './plugins/context-assembler.js';
+import * as contextCompactorPlugin from './plugins/context-compactor.js';
+import * as toolOutputPrunerPlugin from './plugins/tool-output-pruner.js';
 import { AcpTransport } from './transport.js';
 import { DiagEvent, DirectApiProvider } from './types.js';
 
@@ -92,7 +96,17 @@ function createStandaloneDirectContext(): Context {
   ctx.plugin(AcpService);
   ctx.plugin(LlmService);
   ctx.plugin(ToolsService);
+  ctx.plugin({
+    name: 'context-service',
+    inject: ['acp', 'llm'],
+    apply(subCtx) {
+      new ContextService(subCtx);
+    },
+  });
   ctx.plugin(codingToolsPlugin);
+  ctx.plugin(contextAssemblerPlugin);
+  ctx.plugin(toolOutputPrunerPlugin);
+  ctx.plugin(contextCompactorPlugin);
   return ctx;
 }
 
@@ -155,6 +169,38 @@ export class DirectApiAgent implements Agent {
       activeAbort: null,
     };
     this.sessions.set(id, sess);
+    this.ctx.context?.registerDirectSession({
+      providerId: p.id,
+      sessionId: id,
+      getProvider: () => this.getProvider(),
+      getModel: () => sess.model,
+      getCwd: () => sess.cwd,
+      getMessages: () => sess.messages,
+      replaceMessages: (next) => {
+        sess.messages = next;
+        sess.updatedAt = new Date().toISOString();
+      },
+      notifyCompaction: async (summary, stats) => {
+        await this.conn.sessionUpdate({
+          sessionId: sess.id,
+          update: {
+            sessionUpdate: 'agent_thought_chunk',
+            content: {
+              type: 'text',
+              text: `\n[上下文已压缩：约 ${stats.beforeTokens} → ${stats.afterTokens} tokens]\n`,
+            },
+          },
+        });
+        await this.conn.sessionUpdate({
+          sessionId: sess.id,
+          update: {
+            sessionUpdate: 'usage_update',
+            used: stats.afterTokens,
+            size: stats.size,
+          },
+        });
+      },
+    });
     return {
       sessionId: id,
       configOptions: buildConfigOptions(p, sess),
@@ -203,6 +249,7 @@ export class DirectApiAgent implements Agent {
     const sess = this.sessions.get(params.sessionId);
     if (sess) {
       sess.activeAbort?.abort();
+      this.ctx.context?.unregisterDirectSession(this.getProvider().id, sess.id);
       this.sessions.delete(params.sessionId);
     }
     return {};
@@ -239,6 +286,32 @@ export class DirectApiAgent implements Agent {
 
     const userText = extractPromptText(params.prompt).trim();
     if (!userText) return { stopReason: 'end_turn' };
+
+    // Built-in /compact slash command for Direct-API sessions
+    if (/^\/compact(?:\s+([\s\S]*))?$/i.test(userText)) {
+      const p = this.getProvider();
+      const focus = userText.replace(/^\/compact\s*/i, '').trim() || undefined;
+      try {
+        const res = await this.ctx.context.compactDirectSession(p.id, sess.id, {
+          focus,
+          trigger: 'manual',
+        });
+        const reply = res.compacted
+          ? `✅ 已完成上下文压缩：消息从 ${res.beforeMessages} 条精简为 ${res.afterMessages} 条，估算 Token 从 ~${res.beforeTokens} 降至 ~${res.afterTokens}。\n\n${res.summary}`
+          : `ℹ️ ${res.reason || '当前会话消息较少，暂无需压缩。'}`;
+        await this.conn.sessionUpdate({
+          sessionId: sess.id,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: reply } },
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        await this.conn.sessionUpdate({
+          sessionId: sess.id,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `压缩失败：${msg}` } },
+        });
+      }
+      return { stopReason: 'end_turn' };
+    }
 
     if (sess.messages.length === 0) {
       sess.title = userText.slice(0, 42);

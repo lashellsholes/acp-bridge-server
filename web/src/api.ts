@@ -1,12 +1,19 @@
 import {
   AppSettings,
   AuditLogEntry,
+  CompactSessionResult,
+  HandoffBuildResult,
   PluginPublicRecord,
   PluginsListResponse,
   PresetTemplate,
   ProbeResult,
   PublicProvider,
+  SessionContextStats,
   SessionStateRecord,
+  SubagentOrchestratorOptions,
+  SubagentRunRecord,
+  SubagentSpawnInput,
+  SubagentTargetProvider,
 } from './types';
 
 const TOKEN_STORAGE_KEY = 'acp_bridge_token';
@@ -168,6 +175,54 @@ export const api = {
     apiFetch<{ active: boolean; entries: AuditLogEntry[] }>(`/api/plugins/audit-logs?limit=${limit}`),
   clearAuditLogs: () =>
     apiFetch<{ ok: boolean; active: boolean; entries: AuditLogEntry[] }>('/api/plugins/audit-logs/clear', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  getContextStats: (providerId: string, sessionId: string) =>
+    apiFetch<{ ok: boolean; stats: SessionContextStats }>(
+      `/api/context/stats?providerId=${encodeURIComponent(providerId)}&sessionId=${encodeURIComponent(sessionId)}`,
+    ),
+  compactContext: (body: { providerId: string; sessionId: string; focus?: string }) =>
+    apiFetch<{ ok: boolean; result: CompactSessionResult; stats: SessionContextStats }>(
+      '/api/context/compact',
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+  buildHandoff: (body: {
+    sourceProviderId: string;
+    sourceSessionId?: string;
+    targetProviderId?: string;
+    cwd?: string;
+    goal?: string;
+    turns?: Array<{ role: 'user' | 'assistant' | 'system'; text: string }>;
+  }) =>
+    apiFetch<{ ok: boolean; handoff: HandoffBuildResult }>('/api/context/handoff', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  getSubagents: (limit = 50) =>
+    apiFetch<{
+      ok: boolean;
+      runs: SubagentRunRecord[];
+      options: SubagentOrchestratorOptions;
+      targets: SubagentTargetProvider[];
+    }>(`/api/subagents?limit=${limit}`),
+  spawnSubagents: (tasks: SubagentSpawnInput[]) =>
+    apiFetch<{ ok: boolean; runs: SubagentRunRecord[] }>('/api/subagents/spawn', {
+      method: 'POST',
+      body: JSON.stringify({ tasks }),
+    }),
+  cancelSubagent: (runId: string) =>
+    apiFetch<{ ok: boolean; run: SubagentRunRecord }>(
+      `/api/subagents/${encodeURIComponent(runId)}/cancel`,
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
+  deleteSubagent: (runId: string) =>
+    apiFetch<{ ok: boolean; runs: SubagentRunRecord[] }>(
+      `/api/subagents/${encodeURIComponent(runId)}`,
+      { method: 'DELETE' },
+    ),
+  clearFinishedSubagents: () =>
+    apiFetch<{ ok: boolean; cleared: number; runs: SubagentRunRecord[] }>('/api/subagents/clear', {
       method: 'POST',
       body: JSON.stringify({}),
     }),
