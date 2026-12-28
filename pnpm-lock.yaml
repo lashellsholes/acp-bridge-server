@@ -1,12 +1,21 @@
 lockfileVersion: '9.0'
 
 settings:
-  autoInstallPeers: true
+  autoInstallPeers: false
   excludeLinksFromLockfile: false
 
 importers:
 
   .: {}
+
+  dsh-plugin:
+    devDependencies:
+      '@types/node':
+        specifier: ^22.15.0
+        version: 22.20.8
+      typescript:
+        specifier: ^5.8.3
+        version: 5.9.3
 
   server:
     dependencies:

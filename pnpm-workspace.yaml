@@ -3,5 +3,7 @@ packages:
   - "web"
   - "dsh-plugin"
 
+autoInstallPeers: false
+
 allowBuilds:
   esbuild: true

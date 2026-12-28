@@ -33,9 +33,13 @@
     }
   },
   "scripts": {
-    "build": "../server/node_modules/.bin/tsc -p tsconfig.json",
-    "typecheck": "../server/node_modules/.bin/tsc -p tsconfig.json --noEmit",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --test test/*.test.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.2.1",

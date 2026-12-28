@@ -9,10 +9,7 @@
     "esModuleInterop": true,
     "skipLibCheck": true,
     "declaration": true,
-    "sourceMap": true,
-    "typeRoots": [
-      "../server/node_modules/@types"
-    ]
+    "sourceMap": true
   },
   "include": ["src/**/*.ts", "src/**/*.d.ts"]
 }
