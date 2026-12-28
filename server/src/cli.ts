@@ -243,6 +243,7 @@ Usage:
     console.log(
       `🔗 SSH    : ssh -N -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -L 127.0.0.1:${port}:127.0.0.1:${port} user@your-vps`,
     );
+    void kernel.manager.warmupCapabilities();
   });
 }
 

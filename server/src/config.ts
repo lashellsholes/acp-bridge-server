@@ -362,6 +362,17 @@ export function buildDefaultConfig(): AppConfig {
       notes: '复用 ~/.codex 登录态',
     },
     {
+      id: 'claude',
+      kind: 'stdio',
+      name: 'Claude Code',
+      command: 'claude-agent-acp',
+      args: [],
+      env: {},
+      defaultCwd: baseCwd,
+      enabled: true,
+      notes: '复用 Claude Code 登录态 (claude-agent-acp)',
+    },
+    {
       id: 'cursor',
       kind: 'stdio',
       name: 'Cursor Agent',

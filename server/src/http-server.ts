@@ -208,6 +208,13 @@ export function createBridgeHttpServer(manager: ProviderManager, opts: HttpServe
         return;
       }
 
+      if (method === 'GET' && pathname === '/api/capabilities') {
+        const refresh = urlObj.searchParams.get('refresh') === '1' || urlObj.searchParams.get('refresh') === 'true';
+        const capabilities = await manager.listAllCapabilities(refresh);
+        sendJson(res, 200, { ok: true, capabilities });
+        return;
+      }
+
       if (method === 'GET' && pathname === '/api/providers') {
         sendJson(res, 200, {
           providers: manager.listPublicProviders(),
@@ -330,6 +337,25 @@ export function createBridgeHttpServer(manager: ProviderManager, opts: HttpServe
         }
         if (subAct === 'cancel' && method === 'POST') {
           const run = cordisCtx.subagents.cancel(runId);
+          sendJson(res, 200, { ok: true, run });
+          return;
+        }
+        if (subAct === 'permission' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const requestId = String(body.requestId || '').trim();
+          const decisionRaw = String(body.decision || '').trim();
+          if (!requestId) {
+            sendJson(res, 400, { error: '请提供 requestId' });
+            return;
+          }
+          const decision =
+            decisionRaw === 'allow' || decisionRaw === 'reject' || decisionRaw === 'cancel'
+              ? decisionRaw
+              : 'reject';
+          const optionId = typeof body.optionId === 'string' && body.optionId.trim()
+            ? body.optionId.trim()
+            : undefined;
+          const run = cordisCtx.subagents.respondPermission(runId, requestId, decision, optionId);
           sendJson(res, 200, { ok: true, run });
           return;
         }
@@ -612,6 +638,13 @@ export function createBridgeHttpServer(manager: ProviderManager, opts: HttpServe
         if (action === 'probe' && method === 'POST') {
           const result = await manager.probeProvider(id);
           sendJson(res, 200, result);
+          return;
+        }
+
+        if (action === 'capabilities' && method === 'GET') {
+          const refresh = urlObj.searchParams.get('refresh') === '1' || urlObj.searchParams.get('refresh') === 'true';
+          const capabilities = await manager.inspectProviderCapabilities(id, refresh);
+          sendJson(res, 200, { ok: true, capabilities });
           return;
         }
 

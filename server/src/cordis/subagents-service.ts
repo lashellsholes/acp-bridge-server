@@ -8,10 +8,26 @@ import type {
   LlmMessage,
   LlmToolCall,
   LlmUsage,
+  PendingPermissionInfo,
+  SubagentApprovalMode,
   SubagentOrchestratorOptions,
+  SubagentPermissionMode,
   SubagentRunRecord,
   SubagentSpawnRequest,
 } from './types.js';
+
+const PROVIDER_ALIASES: Record<string, string[]> = {
+  codex: ['codex', 'codex-acp'],
+  'codex-acp': ['codex-acp', 'codex'],
+  gemini: ['gemini', 'gemini-cli'],
+  'gemini-cli': ['gemini-cli', 'gemini'],
+  claude: ['claude', 'claude-code'],
+  'claude-code': ['claude-code', 'claude'],
+  agy: ['agy', 'antigravity'],
+  antigravity: ['antigravity', 'agy'],
+  cursor: ['cursor', 'cursor-agent'],
+  'cursor-agent': ['cursor-agent', 'cursor'],
+};
 
 const SUBAGENT_META_TOOLS = new Set([
   'spawn_subagent',
@@ -28,11 +44,21 @@ const DEFAULT_OPTIONS: SubagentOrchestratorOptions = {
   maxDirectSteps: 8,
 };
 
+interface PendingPermissionResolver {
+  info: PendingPermissionInfo;
+  resolve: (decision: { outcome: 'allow' | 'reject' | 'cancel'; optionId?: string }) => void;
+}
+
 interface InternalSubagentRun {
   record: SubagentRunRecord;
   provider: ProviderConfig;
   maxSteps: number;
   timeoutMs: number;
+  rawPrompt: boolean;
+  reasoningEffort?: string;
+  permissionMode?: SubagentPermissionMode;
+  approvalMode: SubagentApprovalMode;
+  pendingPermissions: Map<string, PendingPermissionResolver>;
   abort: AbortController;
   donePromise: Promise<SubagentRunRecord>;
   resolveDone: (rec: SubagentRunRecord) => void;
@@ -44,6 +70,12 @@ function cloneRecord(rec: SubagentRunRecord): SubagentRunRecord {
     ...rec,
     toolCalls: rec.toolCalls.map((t) => ({ ...t })),
     usage: rec.usage ? { ...rec.usage } : undefined,
+    pendingPermission: rec.pendingPermission
+      ? {
+          ...rec.pendingPermission,
+          options: rec.pendingPermission.options.map((o) => ({ ...o })),
+        }
+      : null,
   };
 }
 
@@ -121,7 +153,13 @@ export class SubagentsService extends Service {
   private resolveTargetProvider(requestedId?: string): ProviderConfig {
     const cfg = this.ctx.providers.getConfig();
     if (requestedId && requestedId.trim()) {
-      const found = this.ctx.providers.getProviderRaw(requestedId.trim());
+      const normalized = requestedId.trim();
+      const candidates = PROVIDER_ALIASES[normalized.toLowerCase()] ?? [normalized];
+      let found: ProviderConfig | undefined;
+      for (const candidate of candidates) {
+        found = this.ctx.providers.getProviderRaw(candidate);
+        if (found) break;
+      }
       if (!found) throw new Error(`子代理目标服务 "${requestedId}" 不存在`);
       if (found.kind === 'stdio' && !this.options.allowExternalCliSubagents) {
         throw new Error('当前插件配置已禁止使用外部 CLI 作为子代理，请选用直连 API 服务或在插件配置中开启');
@@ -159,7 +197,22 @@ export class SubagentsService extends Service {
 
     const id = 'sub_' + crypto.randomBytes(5).toString('hex');
     const role = (req.role || '').trim() || `子代理 (${provider.name})`;
-    const readonly = req.readonly !== undefined ? Boolean(req.readonly) : this.options.defaultReadonly;
+    const permissionMode = req.permissionMode;
+    const readonly =
+      req.readonly !== undefined
+        ? Boolean(req.readonly)
+        : permissionMode === 'read-only'
+          ? true
+          : permissionMode === 'workspace-write' || permissionMode === 'danger-full-access'
+            ? false
+            : this.options.defaultReadonly;
+    const approvalMode: SubagentApprovalMode =
+      req.approvalMode ??
+      (permissionMode === 'danger-full-access'
+        ? 'auto-allow'
+        : readonly
+          ? 'readonly-reject'
+          : 'auto-allow');
     const model =
       req.model?.trim() || (provider.kind === 'direct-api' ? provider.defaultModel : undefined);
 
@@ -179,6 +232,9 @@ export class SubagentsService extends Service {
       parentProviderId: req.parentProviderId,
       parentSessionId: req.parentSessionId,
       readonly,
+      ...(permissionMode ? { permissionMode } : {}),
+      approvalMode,
+      pendingPermission: null,
       status: 'queued',
       output: '',
       thought: '',
@@ -195,6 +251,11 @@ export class SubagentsService extends Service {
       provider,
       maxSteps: Math.max(1, Math.min(24, req.maxSteps ?? this.options.maxDirectSteps)),
       timeoutMs: Math.max(5000, Math.min(1_800_000, req.timeoutMs ?? this.options.defaultTimeoutMs)),
+      rawPrompt: Boolean(req.rawPrompt),
+      reasoningEffort: req.reasoningEffort?.trim() || undefined,
+      permissionMode,
+      approvalMode,
+      pendingPermissions: new Map(),
       abort: new AbortController(),
       donePromise,
       resolveDone,
@@ -257,9 +318,33 @@ export class SubagentsService extends Service {
     ]);
   }
 
+  respondPermission(
+    runId: string,
+    requestId: string,
+    decision: 'allow' | 'reject' | 'cancel',
+    optionId?: string,
+  ): SubagentRunRecord {
+    const run = this.runs.get(runId);
+    if (!run) throw new Error(`子代理任务 "${runId}" 不存在`);
+    const pending = run.pendingPermissions.get(requestId);
+    if (!pending) throw new Error(`权限请求 "${requestId}" 不存在或已处理`);
+    run.pendingPermissions.delete(requestId);
+    const nextPending = Array.from(run.pendingPermissions.values())[0]?.info ?? null;
+    run.record.pendingPermission = nextPending;
+    pending.resolve({ outcome: decision, optionId });
+    this.broadcast(run, true);
+    return cloneRecord(run.record);
+  }
+
   cancel(runId: string): SubagentRunRecord {
     const run = this.runs.get(runId);
     if (!run) throw new Error(`子代理任务 "${runId}" 不存在`);
+
+    for (const [, p] of run.pendingPermissions) {
+      p.resolve({ outcome: 'cancel' });
+    }
+    run.pendingPermissions.clear();
+    run.record.pendingPermission = null;
 
     if (run.record.status === 'queued') {
       const qIdx = this.queue.indexOf(runId);
@@ -550,6 +635,11 @@ export class SubagentsService extends Service {
     };
 
     const onAbort = () => {
+      for (const [, p] of run.pendingPermissions) {
+        p.resolve({ outcome: 'cancel' });
+      }
+      run.pendingPermissions.clear();
+      run.record.pendingPermission = null;
       if (activeSessionId) {
         void transport
           .send({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: activeSessionId } })
@@ -576,7 +666,7 @@ export class SubagentsService extends Service {
         return;
       }
 
-      // Agent-initiated permission request -> auto-resolve via Cordis policy
+      // Agent-initiated permission request -> interactive approval or Cordis policy
       if (msg.method === 'session/request_permission' && msg.id !== undefined) {
         const params = msg.params || {};
         const tc = params.toolCall || {};
@@ -584,35 +674,72 @@ export class SubagentsService extends Service {
           ? params.options
           : [];
         const kind = String(tc.kind || '').toLowerCase();
-        const isReadonlyKind = kind === 'read' || kind === 'search';
+        const isReadonlyKind = kind === 'read' || kind === 'search' || kind === 'think';
 
         void (async () => {
-          const decision = await this.ctx.acp.evaluatePermission(
-            {
-              providerId: provider.id,
-              sessionId: activeSessionId || run.record.id,
+          let chosenOutcome: 'allow' | 'reject' | 'cancel' = 'allow';
+          let chosenOptionId: string | undefined;
+
+          if (run.approvalMode === 'interactive' && !isReadonlyKind) {
+            const requestId = 'perm_' + crypto.randomBytes(5).toString('hex');
+            const info: PendingPermissionInfo = {
+              requestId,
               toolCallId: String(tc.toolCallId || ''),
-              title: String(tc.title || ''),
-              kind,
+              title: String(tc.title || tc.kind || 'Tool action'),
+              kind: kind || 'other',
               mutating: !isReadonlyKind,
               rawInput: tc.rawInput,
               options,
-            },
-            async () => {
-              if (run.record.readonly && !isReadonlyKind) {
-                const rejOpt = options.find((o) => o.kind?.startsWith('reject') || o.optionId.includes('reject'));
-                return { outcome: 'reject', optionId: rejOpt?.optionId, reason: 'Subagent readonly mode' };
-              }
-              const allowOpt = options.find((o) => o.kind?.startsWith('allow') || o.optionId.includes('allow'));
-              return { outcome: 'allow', optionId: allowOpt?.optionId ?? options[0]?.optionId };
-            },
-          );
+              requestedAt: new Date().toISOString(),
+            };
+            const interactiveDecision = await new Promise<{
+              outcome: 'allow' | 'reject' | 'cancel';
+              optionId?: string;
+            }>((resolve) => {
+              run.pendingPermissions.set(requestId, { info, resolve });
+              run.record.pendingPermission = info;
+              this.broadcast(run, true);
+            });
+            chosenOutcome = interactiveDecision.outcome;
+            chosenOptionId = interactiveDecision.optionId;
+          } else {
+            const decision = await this.ctx.acp.evaluatePermission(
+              {
+                providerId: provider.id,
+                sessionId: activeSessionId || run.record.id,
+                toolCallId: String(tc.toolCallId || ''),
+                title: String(tc.title || ''),
+                kind,
+                mutating: !isReadonlyKind,
+                rawInput: tc.rawInput,
+                options,
+              },
+              async () => {
+                if (run.approvalMode === 'readonly-reject' && !isReadonlyKind) {
+                  const rejOpt = options.find((o) => o.kind?.startsWith('reject') || o.optionId.includes('reject'));
+                  return { outcome: 'reject', optionId: rejOpt?.optionId, reason: 'Subagent readonly mode' };
+                }
+                const allowOpt = options.find((o) => o.kind?.startsWith('allow') || o.optionId.includes('allow'));
+                return { outcome: 'allow', optionId: allowOpt?.optionId ?? options[0]?.optionId };
+              },
+            );
+            chosenOutcome = decision.outcome === 'allow' ? 'allow' : 'reject';
+            chosenOptionId = decision.optionId;
+          }
 
+          if (chosenOutcome === 'cancel') {
+            await transport
+              .send({ jsonrpc: '2.0', id: msg.id, result: { outcome: { outcome: 'cancelled' } } })
+              .catch(() => {});
+            return;
+          }
+
+          const allowOpt = options.find((o) => o.kind?.startsWith('allow') || o.optionId.includes('allow'));
           const rejectOpt = options.find((o) => o.kind?.startsWith('reject') || o.optionId.includes('reject'));
           const chosenId =
-            decision.outcome === 'allow'
-              ? decision.optionId ?? options[0]?.optionId
-              : decision.optionId ?? rejectOpt?.optionId;
+            chosenOutcome === 'allow'
+              ? chosenOptionId ?? allowOpt?.optionId ?? options[0]?.optionId
+              : chosenOptionId ?? rejectOpt?.optionId;
 
           const result = chosenId
             ? { outcome: { outcome: 'selected', optionId: chosenId } }
@@ -664,21 +791,152 @@ export class SubagentsService extends Service {
       activeSessionId = String(sessRes?.sessionId || '');
       if (!activeSessionId) throw new Error('外部 ACP 服务未能创建子代理会话');
 
-      if (run.record.model) {
+      const configOptions: Array<Record<string, any>> = Array.isArray(sessRes?.configOptions)
+        ? sessRes.configOptions
+        : [];
+
+      const flattenValues = (opt: Record<string, any> | undefined): string[] => {
+        const values: string[] = [];
+        const rawOpts = Array.isArray(opt?.options) ? opt.options : [];
+        for (const item of rawOpts) {
+          if (item && typeof item.value === 'string') values.push(item.value);
+          if (Array.isArray(item?.options)) {
+            for (const sub of item.options) {
+              if (sub && typeof sub.value === 'string') values.push(sub.value);
+            }
+          }
+        }
+        return values;
+      };
+
+      if (run.record.model && run.record.model !== 'default') {
+        const modelOpt = configOptions.find(
+          (o) => String(o?.category || o?.id || '').toLowerCase() === 'model',
+        );
+        const modelConfigId = typeof modelOpt?.id === 'string' ? modelOpt.id : 'model';
         await sendRequest('session/set_config_option', {
           sessionId: activeSessionId,
-          configId: 'model',
+          configId: modelConfigId,
           value: run.record.model,
-        }).catch(() => {});
+        }).catch(async () => {
+          await sendRequest('session/set_model', {
+            sessionId: activeSessionId,
+            modelId: run.record.model,
+          }).catch(() => {});
+        });
       }
 
-      const framedPrompt = [
-        `[委派子代理角色：${run.record.role}]`,
-        run.record.readonly ? '[运行模式：只读调研模式，请勿修改文件]' : '',
-        run.record.task,
-      ]
-        .filter(Boolean)
-        .join('\n');
+      if (run.permissionMode) {
+        const modeOpt = configOptions.find(
+          (o) => String(o?.category || o?.id || '').toLowerCase() === 'mode',
+        );
+        const availableModeIds = [
+          ...flattenValues(modeOpt),
+          ...(Array.isArray(sessRes?.modes?.availableModes)
+            ? sessRes.modes.availableModes
+                .map((m: any) => (typeof m?.id === 'string' ? m.id : ''))
+                .filter(Boolean)
+            : []),
+        ];
+        const modePreferences: Record<SubagentPermissionMode, string[]> = {
+          'read-only': ['read-only', 'readonly', 'plan', 'default'],
+          'workspace-write': ['workspace-write', 'default', 'accept-edits'],
+          'danger-full-access': ['full-access', 'bypass', 'yolo', 'auto', 'agent', 'accept-edits'],
+        };
+        const preferred = modePreferences[run.permissionMode] ?? [];
+        let targetMode: string | undefined;
+        for (const cand of preferred) {
+          const hit = availableModeIds.find(
+            (v) => v.toLowerCase() === cand || v.toLowerCase().includes(cand),
+          );
+          if (hit) {
+            targetMode = hit;
+            break;
+          }
+        }
+        if (targetMode) {
+          const modeConfigId = typeof modeOpt?.id === 'string' ? modeOpt.id : 'mode';
+          await sendRequest('session/set_config_option', {
+            sessionId: activeSessionId,
+            configId: modeConfigId,
+            value: targetMode,
+          }).catch(async () => {
+            await sendRequest('session/set_mode', {
+              sessionId: activeSessionId,
+              modeId: targetMode,
+            }).catch(() => {});
+          });
+        }
+      }
+
+      if (run.reasoningEffort) {
+        const effortOpt = configOptions.find((o) => {
+          const cat = String(o?.category || o?.id || '').toLowerCase();
+          return (
+            cat === 'thought_level' ||
+            cat === 'reasoning_effort' ||
+            cat === 'thinking_level' ||
+            cat.includes('effort') ||
+            cat.includes('thought') ||
+            cat.includes('thinking')
+          );
+        });
+
+        const resolveOptionValue = (opt: Record<string, any> | undefined, requested: string): string => {
+          const reqLower = requested.toLowerCase();
+          const flatValues = flattenValues(opt);
+          if (!flatValues.length) return requested;
+
+          const exact = flatValues.find((v) => v.toLowerCase() === reqLower);
+          if (exact) return exact;
+
+          const fallbacks: Record<string, string[]> = {
+            off: ['off', 'none', 'disabled', 'minimal', 'low'],
+            low: ['low', 'minimal', 'medium'],
+            medium: ['medium', 'default', 'normal', 'balanced', 'high'],
+            high: ['high', 'xhigh', 'max', 'medium'],
+            xhigh: ['xhigh', 'max', 'very_high', 'extra_high', 'high'],
+            max: ['max', 'ultra', 'xhigh', 'high'],
+            ultra: ['ultra', 'max', 'xhigh', 'high'],
+          };
+          for (const cand of fallbacks[reqLower] ?? [reqLower]) {
+            const matched = flatValues.find((v) => v.toLowerCase() === cand || v.toLowerCase().includes(cand));
+            if (matched) return matched;
+          }
+          return requested;
+        };
+
+        if (effortOpt && typeof effortOpt.id === 'string') {
+          const value = resolveOptionValue(effortOpt, run.reasoningEffort);
+          await sendRequest('session/set_config_option', {
+            sessionId: activeSessionId,
+            configId: effortOpt.id,
+            value,
+          }).catch(() => {});
+        } else {
+          await sendRequest('session/set_config_option', {
+            sessionId: activeSessionId,
+            configId: 'reasoning_effort',
+            value: run.reasoningEffort,
+          }).catch(async () => {
+            await sendRequest('session/set_config_option', {
+              sessionId: activeSessionId,
+              configId: 'thought_level',
+              value: run.reasoningEffort,
+            }).catch(() => {});
+          });
+        }
+      }
+
+      const framedPrompt = run.rawPrompt
+        ? run.record.task
+        : [
+            `[委派子代理角色：${run.record.role}]`,
+            run.record.readonly ? '[运行模式：只读调研模式，请勿修改文件]' : '',
+            run.record.task,
+          ]
+            .filter(Boolean)
+            .join('\n');
 
       await sendRequest('session/prompt', {
         sessionId: activeSessionId,

@@ -21,6 +21,27 @@ import {
   PublicProvider,
 } from './types.js';
 
+export interface ProviderOptionItem {
+  id: string;
+  name: string;
+  description?: string;
+}
+
+export interface ProviderCapabilitiesSnapshot {
+  providerId: string;
+  kind: 'stdio' | 'direct-api';
+  available: boolean;
+  detectedBinary: string | null;
+  models: ProviderOptionItem[];
+  currentModel?: string;
+  efforts: ProviderOptionItem[];
+  defaultEffort?: string;
+  modes: ProviderOptionItem[];
+  currentMode?: string;
+  probedAt: string;
+  error?: string;
+}
+
 interface RuntimeSlot {
   transport: AcpTransport;
   hub: EventHub;
@@ -28,9 +49,54 @@ interface RuntimeSlot {
   unsubDiag: () => void;
 }
 
+const CAPABILITIES_TTL_MS = 10 * 60 * 1000;
+
+const MANAGER_PROVIDER_ALIASES: Record<string, string[]> = {
+  codex: ['codex', 'codex-acp'],
+  'codex-acp': ['codex-acp', 'codex'],
+  gemini: ['gemini', 'gemini-cli'],
+  'gemini-cli': ['gemini-cli', 'gemini'],
+  claude: ['claude', 'claude-code'],
+  'claude-code': ['claude-code', 'claude'],
+  agy: ['agy', 'antigravity'],
+  antigravity: ['antigravity', 'agy'],
+  cursor: ['cursor', 'cursor-agent'],
+  'cursor-agent': ['cursor-agent', 'cursor'],
+};
+
+function flattenConfigOptions(rawOpts: unknown): ProviderOptionItem[] {
+  if (!Array.isArray(rawOpts)) return [];
+  const out: ProviderOptionItem[] = [];
+  const seen = new Set<string>();
+  const pushOpt = (item: any) => {
+    const id = typeof item?.value === 'string' ? item.value.trim() : '';
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    out.push({
+      id,
+      name: typeof item?.name === 'string' && item.name.trim() ? item.name.trim() : id,
+      ...(typeof item?.description === 'string' && item.description.trim()
+        ? { description: item.description.trim() }
+        : {}),
+    });
+  };
+  for (const item of rawOpts) {
+    if (item && typeof item === 'object') {
+      if (Array.isArray((item as any).options)) {
+        for (const sub of (item as any).options) pushOpt(sub);
+      } else {
+        pushOpt(item);
+      }
+    }
+  }
+  return out;
+}
+
 export class ProviderManager {
   private config: AppConfig;
   private readonly runtimes = new Map<string, RuntimeSlot>();
+  private readonly capabilitiesCache = new Map<string, { at: number; snapshot: ProviderCapabilitiesSnapshot }>();
+  private readonly capabilitiesInFlight = new Map<string, Promise<ProviderCapabilitiesSnapshot>>();
   private cordisCtx?: Context;
 
   constructor(cordisCtx?: Context) {
@@ -51,7 +117,255 @@ export class ProviderManager {
   }
 
   getProviderRaw(id: string): ProviderConfig | undefined {
-    return this.config.providers.find((p) => p.id === id);
+    const direct = this.config.providers.find((p) => p.id === id);
+    if (direct) return direct;
+    const aliases = MANAGER_PROVIDER_ALIASES[id.toLowerCase()];
+    if (!aliases) return undefined;
+    for (const candidate of aliases) {
+      const found = this.config.providers.find((p) => p.id === candidate);
+      if (found) return found;
+    }
+    return undefined;
+  }
+
+  async inspectProviderCapabilities(
+    id: string,
+    forceRefresh = false,
+  ): Promise<ProviderCapabilitiesSnapshot> {
+    const p = this.getProviderRaw(id);
+    if (!p) throw new Error(`Provider "${id}" 不存在`);
+
+    if (!forceRefresh) {
+      const cached = this.capabilitiesCache.get(p.id);
+      if (cached && Date.now() - cached.at < CAPABILITIES_TTL_MS) {
+        return cached.snapshot;
+      }
+    }
+
+    const inFlight = this.capabilitiesInFlight.get(p.id);
+    if (inFlight && !forceRefresh) return inFlight;
+
+    const task = this.probeProviderCapabilitiesInternal(p).finally(() => {
+      if (this.capabilitiesInFlight.get(p.id) === task) {
+        this.capabilitiesInFlight.delete(p.id);
+      }
+    });
+    this.capabilitiesInFlight.set(p.id, task);
+    return task;
+  }
+
+  async listAllCapabilities(forceRefresh = false): Promise<ProviderCapabilitiesSnapshot[]> {
+    const targets = this.config.providers.filter((p) => p.enabled);
+    return Promise.all(targets.map((p) => this.inspectProviderCapabilities(p.id, forceRefresh)));
+  }
+
+  async warmupCapabilities(): Promise<void> {
+    const targets = this.config.providers.filter((p) => {
+      if (!p.enabled || p.id === 'dsh') return false;
+      if (p.kind === 'stdio') return Boolean(resolveBinary(p.command));
+      return true;
+    });
+    await Promise.allSettled(targets.map((p) => this.inspectProviderCapabilities(p.id, false)));
+  }
+
+  private async probeProviderCapabilitiesInternal(
+    p: ProviderConfig,
+  ): Promise<ProviderCapabilitiesSnapshot> {
+    const detectedBinary = p.kind === 'stdio' ? resolveBinary(p.command) : null;
+    if (p.kind === 'direct-api') {
+      const snap: ProviderCapabilitiesSnapshot = {
+        providerId: p.id,
+        kind: 'direct-api',
+        available: Boolean(
+          p.baseUrl &&
+            (resolveDirectApiKey(p) || p.baseUrl.includes('127.0.0.1') || p.baseUrl.includes('localhost')),
+        ),
+        detectedBinary: null,
+        models: p.models.map((m) => ({ id: m, name: m })),
+        currentModel: p.defaultModel || p.models[0],
+        efforts: [],
+        modes: [],
+        probedAt: new Date().toISOString(),
+      };
+      this.capabilitiesCache.set(p.id, { at: Date.now(), snapshot: snap });
+      return snap;
+    }
+
+    if (!detectedBinary) {
+      const snap: ProviderCapabilitiesSnapshot = {
+        providerId: p.id,
+        kind: 'stdio',
+        available: false,
+        detectedBinary: null,
+        models: [],
+        efforts: [],
+        modes: [],
+        probedAt: new Date().toISOString(),
+      };
+      this.capabilitiesCache.set(p.id, { at: Date.now(), snapshot: snap });
+      return snap;
+    }
+
+    const transport = new StdioAcpTransport(p);
+    let seq = 1;
+    const pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
+
+    const rpc = (method: string, params: Record<string, unknown>, timeoutMs = 15_000): Promise<any> => {
+      const reqId = seq++;
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          pending.delete(reqId);
+          reject(new Error(`ACP ${method} timed out (${timeoutMs}ms)`));
+        }, timeoutMs);
+        pending.set(reqId, {
+          resolve: (v) => {
+            clearTimeout(timer);
+            resolve(v);
+          },
+          reject: (e) => {
+            clearTimeout(timer);
+            reject(e);
+          },
+        });
+        transport.send({ jsonrpc: '2.0', id: reqId, method, params }).catch((err) => {
+          clearTimeout(timer);
+          pending.delete(reqId);
+          reject(err instanceof Error ? err : new Error(String(err)));
+        });
+      });
+    };
+
+    const unsubMsg = transport.onMessage((rawMsg) => {
+      if (!rawMsg || typeof rawMsg !== 'object') return;
+      const msg = rawMsg as Record<string, any>;
+      if (typeof msg.id === 'number' && !msg.method && pending.has(msg.id)) {
+        const h = pending.get(msg.id)!;
+        pending.delete(msg.id);
+        if (msg.error) h.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+        else h.resolve(msg.result);
+      }
+    });
+
+    try {
+      await transport.start();
+      await rpc('initialize', {
+        protocolVersion: PROTOCOL_VERSION,
+        clientCapabilities: {},
+        clientInfo: { name: 'acp-bridge-capabilities', version: '0.3.0' },
+      });
+      const cwd =
+        p.defaultCwd?.trim() ||
+        this.config.favoriteCwds?.[0] ||
+        this.config.allowedCwds?.[0] ||
+        process.cwd();
+      const sess = await rpc('session/new', { cwd, mcpServers: [] });
+
+      const configOptions: Array<Record<string, any>> = Array.isArray(sess?.configOptions)
+        ? sess.configOptions
+        : [];
+
+      const modelOpt = configOptions.find(
+        (o) => String(o?.category || o?.id || '').toLowerCase() === 'model',
+      );
+      const effortOpt = configOptions.find((o) => {
+        const cat = String(o?.category || o?.id || '').toLowerCase();
+        return (
+          cat === 'thought_level' ||
+          cat === 'reasoning_effort' ||
+          cat === 'thinking_level' ||
+          cat.includes('effort') ||
+          cat.includes('thought') ||
+          cat.includes('thinking')
+        );
+      });
+      const modeOpt = configOptions.find(
+        (o) => String(o?.category || o?.id || '').toLowerCase() === 'mode',
+      );
+
+      let models = flattenConfigOptions(modelOpt?.options);
+      let currentModel =
+        typeof modelOpt?.currentValue === 'string' ? modelOpt.currentValue : undefined;
+
+      if (models.length === 0 && Array.isArray(sess?.models?.availableModels)) {
+        const seen = new Set<string>();
+        for (const m of sess.models.availableModels) {
+          const mid = typeof m?.modelId === 'string' ? m.modelId.trim() : '';
+          if (!mid || seen.has(mid)) continue;
+          seen.add(mid);
+          models.push({
+            id: mid,
+            name: typeof m?.name === 'string' && m.name.trim() ? m.name.trim() : mid,
+            ...(typeof m?.description === 'string' && m.description.trim()
+              ? { description: m.description.trim() }
+              : {}),
+          });
+        }
+        if (!currentModel && typeof sess?.models?.currentModelId === 'string') {
+          currentModel = sess.models.currentModelId;
+        }
+      }
+
+      const efforts = flattenConfigOptions(effortOpt?.options);
+      const defaultEffort =
+        typeof effortOpt?.currentValue === 'string' ? effortOpt.currentValue : undefined;
+
+      let modes = flattenConfigOptions(modeOpt?.options);
+      let currentMode =
+        typeof modeOpt?.currentValue === 'string' ? modeOpt.currentValue : undefined;
+      if (modes.length === 0 && Array.isArray(sess?.modes?.availableModes)) {
+        for (const m of sess.modes.availableModes) {
+          const mid = typeof m?.id === 'string' ? m.id.trim() : '';
+          if (!mid) continue;
+          modes.push({
+            id: mid,
+            name: typeof m?.name === 'string' && m.name.trim() ? m.name.trim() : mid,
+            ...(typeof m?.description === 'string' && m.description.trim()
+              ? { description: m.description.trim() }
+              : {}),
+          });
+        }
+        if (!currentMode && typeof sess?.modes?.currentModeId === 'string') {
+          currentMode = sess.modes.currentModeId;
+        }
+      }
+
+      const snap: ProviderCapabilitiesSnapshot = {
+        providerId: p.id,
+        kind: 'stdio',
+        available: true,
+        detectedBinary,
+        models,
+        ...(currentModel ? { currentModel } : {}),
+        efforts,
+        ...(defaultEffort ? { defaultEffort } : {}),
+        modes,
+        ...(currentMode ? { currentMode } : {}),
+        probedAt: new Date().toISOString(),
+      };
+      this.capabilitiesCache.set(p.id, { at: Date.now(), snapshot: snap });
+      return snap;
+    } catch (err) {
+      const snap: ProviderCapabilitiesSnapshot = {
+        providerId: p.id,
+        kind: 'stdio',
+        available: true,
+        detectedBinary,
+        models: [],
+        efforts: [],
+        modes: [],
+        probedAt: new Date().toISOString(),
+        error: err instanceof Error ? err.message : String(err),
+      };
+      // Cache error briefly (30s) so repeated UI opens don't hammer a broken CLI
+      this.capabilitiesCache.set(p.id, {
+        at: Date.now() - CAPABILITIES_TTL_MS + 30_000,
+        snapshot: snap,
+      });
+      return snap;
+    } finally {
+      unsubMsg();
+      await transport.stop().catch(() => {});
+    }
   }
 
   private getSlotStatus(p: ProviderConfig) {

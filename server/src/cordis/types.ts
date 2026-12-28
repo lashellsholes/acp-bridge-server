@@ -192,6 +192,20 @@ export interface HandoffBuildResult {
 
 export type SubagentRunStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
 
+export type SubagentPermissionMode = 'read-only' | 'workspace-write' | 'danger-full-access';
+export type SubagentApprovalMode = 'auto-allow' | 'readonly-reject' | 'interactive';
+
+export interface PendingPermissionInfo {
+  requestId: string;
+  toolCallId: string;
+  title: string;
+  kind: string;
+  mutating: boolean;
+  rawInput?: unknown;
+  options: Array<{ optionId: string; name: string; kind?: string }>;
+  requestedAt: string;
+}
+
 export interface SubagentRunRecord {
   id: string;
   role: string;
@@ -203,6 +217,9 @@ export interface SubagentRunRecord {
   parentProviderId?: string;
   parentSessionId?: string;
   readonly: boolean;
+  permissionMode?: SubagentPermissionMode;
+  approvalMode?: SubagentApprovalMode;
+  pendingPermission?: PendingPermissionInfo | null;
   status: SubagentRunStatus;
   output: string;
   thought: string;
@@ -220,12 +237,16 @@ export interface SubagentSpawnRequest {
   task: string;
   providerId?: string;
   model?: string;
+  reasoningEffort?: string;
+  permissionMode?: SubagentPermissionMode;
+  approvalMode?: SubagentApprovalMode;
   cwd?: string;
   parentProviderId?: string;
   parentSessionId?: string;
   readonly?: boolean;
   maxSteps?: number;
   timeoutMs?: number;
+  rawPrompt?: boolean;
 }
 
 export interface SubagentOrchestratorOptions {

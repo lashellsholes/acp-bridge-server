@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "本地桥协议",
+    "description": "通过 acp-bridge-server 接入本机已登录的 Codex (codex-acp)、Antigravity (agy)、Gemini CLI、Claude Code、Devin 与 Cursor Agent，支持对话框模型直选与原生子代理委派。"
+  }
+}

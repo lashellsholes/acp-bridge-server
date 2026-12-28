@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Local Bridge Protocol (ACP Bridge)",
+    "description": "Connect to locally logged-in Codex (codex-acp), Antigravity (agy), Gemini CLI, Claude Code, Devin, and Cursor agents via acp-bridge-server with chat model selector integration and native subagent delegation."
+  }
+}

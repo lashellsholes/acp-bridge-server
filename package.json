@@ -4,12 +4,13 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "pnpm --filter @acp-bridge/web build && pnpm --filter @acp-bridge/server build",
+    "build": "pnpm --filter @acp-bridge/web build && pnpm --filter @acp-bridge/server build && pnpm --filter dsh-plugin-acp-bridge build",
     "build:server": "pnpm --filter @acp-bridge/server build",
     "build:web": "pnpm --filter @acp-bridge/web build",
+    "build:dsh-plugin": "pnpm --filter dsh-plugin-acp-bridge build",
     "start": "node server/dist/cli.js",
     "dev:server": "pnpm --filter @acp-bridge/server dev",
     "dev:web": "pnpm --filter @acp-bridge/web dev",
-    "typecheck": "pnpm --filter @acp-bridge/server typecheck && pnpm --filter @acp-bridge/web typecheck"
+    "typecheck": "pnpm --filter @acp-bridge/server typecheck && pnpm --filter @acp-bridge/web typecheck && pnpm --filter dsh-plugin-acp-bridge typecheck"
   }
 }

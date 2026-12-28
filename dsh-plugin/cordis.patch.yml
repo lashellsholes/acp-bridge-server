@@ -1,0 +1,68 @@
+# dsh-plugin-acp-bridge bundle patch:
+# Connects DeepSeek Harness (dsh) to local logged-in ACP CLI agents
+# (codex-acp, agy, gemini, claude, devin, cursor) hosted by acp-bridge-server.
+
+- insert:
+    - id: acp-bridge
+      name: dsh-plugin-acp-bridge
+      config:
+        baseUrl: !!js process.env.ACP_BRIDGE_URL || 'http://127.0.0.1:8787'
+        tokenEnv: ACP_BRIDGE_TOKEN
+        tokenFile: ~/.config/acp-bridge-server/token
+        permission: allow
+        timeoutMs: 300000
+        providerPrefix: acp-bridge-
+        agents:
+          - codex-acp
+          - agy
+          - gemini
+          - claude
+          - devin
+          - cursor
+        registerLlmProvider: true
+        llmProviderId: acp-bridge
+        llmProviderName: 本地桥协议
+        defaultReasoningEffort: medium
+        registerTools: true
+
+    - id: tool-acp-bridge-codex
+      name: '@deepseek-ai/dsh-tool-subagent'
+      config:
+        provider: acp-bridge-codex-acp
+        toolName: acp_codex
+        maxDepth: provider-managed
+
+    - id: tool-acp-bridge-agy
+      name: '@deepseek-ai/dsh-tool-subagent'
+      config:
+        provider: acp-bridge-agy
+        toolName: acp_agy
+        maxDepth: provider-managed
+
+    - id: tool-acp-bridge-gemini
+      name: '@deepseek-ai/dsh-tool-subagent'
+      config:
+        provider: acp-bridge-gemini
+        toolName: acp_gemini
+        maxDepth: provider-managed
+
+    - id: tool-acp-bridge-claude
+      name: '@deepseek-ai/dsh-tool-subagent'
+      config:
+        provider: acp-bridge-claude
+        toolName: acp_claude
+        maxDepth: provider-managed
+
+    - id: tool-acp-bridge-devin
+      name: '@deepseek-ai/dsh-tool-subagent'
+      config:
+        provider: acp-bridge-devin
+        toolName: acp_devin
+        maxDepth: provider-managed
+
+    - id: tool-acp-bridge-cursor
+      name: '@deepseek-ai/dsh-tool-subagent'
+      config:
+        provider: acp-bridge-cursor
+        toolName: acp_cursor
+        maxDepth: provider-managed
