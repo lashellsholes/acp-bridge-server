@@ -163,3 +163,71 @@ export interface ConfigOptionItem {
   options?: ConfigSelectOptionEntry[];
   source?: 'configOption' | 'legacyModel' | 'legacyMode';
 }
+
+export interface PluginConfigField {
+  key: string;
+  label: string;
+  description?: string;
+  type: 'boolean' | 'string' | 'number' | 'textarea' | 'select' | 'string-list';
+  placeholder?: string;
+  options?: Array<{ value: string; label: string }>;
+  defaultValue?: unknown;
+}
+
+export interface EffectMetaItem {
+  label: string;
+  children: EffectMetaItem[];
+}
+
+export type PluginRuntimeStatus = 'active' | 'pending' | 'loading' | 'failed' | 'unloading' | 'disabled';
+
+export interface PluginPublicRecord {
+  id: string;
+  name: string;
+  displayName: string;
+  description: string;
+  version: string;
+  category: string;
+  source: 'builtin' | 'local';
+  filePath?: string;
+  enabled: boolean;
+  state: PluginRuntimeStatus;
+  inject: string[];
+  effects: EffectMetaItem[];
+  config: Record<string, unknown>;
+  configFields: PluginConfigField[];
+  error: string | null;
+  updatedAt: string;
+}
+
+export interface CoreServiceInfo {
+  name: string;
+  description: string;
+}
+
+export interface RegisteredToolInfo {
+  name: string;
+  kind: string;
+  mutating: boolean;
+  description: string;
+}
+
+export interface PluginsListResponse {
+  pluginsDir: string;
+  plugins: PluginPublicRecord[];
+  services: CoreServiceInfo[];
+  tools: RegisteredToolInfo[];
+}
+
+export interface AuditLogEntry {
+  id: string;
+  ts: number;
+  providerId: string;
+  category: 'rpc-in' | 'rpc-out' | 'tool' | 'permission' | 'plugin';
+  summary: string;
+  method?: string;
+  sessionId?: string;
+  toolName?: string;
+  status?: 'ok' | 'blocked' | 'error';
+  durationMs?: number;
+}

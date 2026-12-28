@@ -3,7 +3,9 @@ import fs from 'node:fs';
 import http, { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { Context } from '@deepseek-ai/cordis';
 import { ProviderManager } from './manager.js';
+import { clearAuditLogBuffer, getAuditLogSnapshot } from './plugins/audit-logger.js';
 import { SessionStateStore } from './session-store.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -58,12 +60,14 @@ export interface HttpServerOptions {
   port: number;
   token: string;
   webDistDir?: string;
+  cordisCtx?: Context;
 }
 
 export function createBridgeHttpServer(manager: ProviderManager, opts: HttpServerOptions): http.Server {
   const startedAt = Date.now();
   const webDist = opts.webDistDir || path.resolve(__dirname, '../../web/dist');
-  const sessionStore = new SessionStateStore();
+  const sessionStore = opts.cordisCtx?.sessions ?? new SessionStateStore();
+  const cordisCtx = opts.cordisCtx;
 
   const allowedOrigins = new Set<string>([
     `http://127.0.0.1:${opts.port}`,
@@ -151,13 +155,17 @@ export function createBridgeHttpServer(manager: ProviderManager, opts: HttpServe
 
       // Public health endpoint
       if (method === 'GET' && pathname === '/api/health') {
+        const activePlugins = cordisCtx
+          ? cordisCtx.plugins.listPublicPlugins().filter((p) => p.state === 'active').length
+          : 0;
         sendJson(res, 200, {
           ok: true,
           name: 'acp-bridge-server',
-          version: '0.1.0',
+          version: '0.2.0',
           uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
           port: opts.port,
           host: opts.host,
+          activePlugins,
         });
         return;
       }
@@ -217,6 +225,115 @@ export function createBridgeHttpServer(manager: ProviderManager, opts: HttpServe
         const models = await manager.fetchDirectApiModels(String(body.providerId || ''), body);
         sendJson(res, 200, { ok: true, models });
         return;
+      }
+
+      // Cordis Plugin Management API
+      if (pathname === '/api/plugins' && method === 'GET') {
+        if (!cordisCtx) {
+          sendJson(res, 503, { error: 'Cordis 插件宿主未初始化' });
+          return;
+        }
+        sendJson(res, 200, {
+          pluginsDir: cordisCtx.plugins.pluginsDir,
+          plugins: cordisCtx.plugins.listPublicPlugins(),
+          services: cordisCtx.plugins.listCoreServices(),
+          tools: cordisCtx.tools.listDefinitions().map((t) => ({
+            name: t.name,
+            kind: t.kind,
+            mutating: t.mutating,
+            description: t.description,
+          })),
+        });
+        return;
+      }
+
+      if (pathname === '/api/plugins/scan' && method === 'POST') {
+        if (!cordisCtx) {
+          sendJson(res, 503, { error: 'Cordis 插件宿主未初始化' });
+          return;
+        }
+        const plugins = await cordisCtx.plugins.scanLocalPluginsDir(true);
+        sendJson(res, 200, { ok: true, plugins });
+        return;
+      }
+
+      if (pathname === '/api/plugins/create-starter' && method === 'POST') {
+        if (!cordisCtx) {
+          sendJson(res, 503, { error: 'Cordis 插件宿主未初始化' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const plugin = await cordisCtx.plugins.createStarterPlugin(
+          String(body.id || ''),
+          body.displayName ? String(body.displayName) : undefined,
+        );
+        sendJson(res, 201, { ok: true, plugin, plugins: cordisCtx.plugins.listPublicPlugins() });
+        return;
+      }
+
+      if (pathname === '/api/plugins/install-local' && method === 'POST') {
+        if (!cordisCtx) {
+          sendJson(res, 503, { error: 'Cordis 插件宿主未初始化' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const plugin = await cordisCtx.plugins.installLocalPlugin(String(body.filePath || ''));
+        sendJson(res, 201, { ok: true, plugin, plugins: cordisCtx.plugins.listPublicPlugins() });
+        return;
+      }
+
+      if (pathname === '/api/plugins/audit-logs' && method === 'GET') {
+        const limit = Number(urlObj.searchParams.get('limit') || 80);
+        sendJson(res, 200, getAuditLogSnapshot(Number.isFinite(limit) ? limit : 80));
+        return;
+      }
+
+      if (pathname === '/api/plugins/audit-logs/clear' && method === 'POST') {
+        clearAuditLogBuffer();
+        sendJson(res, 200, { ok: true, ...getAuditLogSnapshot(80) });
+        return;
+      }
+
+      const pm = pathname.match(/^\/api\/plugins\/([^/]+)(?:\/([^/]+))?$/);
+      if (pm) {
+        if (!cordisCtx) {
+          sendJson(res, 503, { error: 'Cordis 插件宿主未初始化' });
+          return;
+        }
+        const pluginId = decodeURIComponent(pm[1]);
+        const pluginAction = pm[2] || '';
+
+        if (pluginAction === 'enable' && method === 'POST') {
+          const plugin = await cordisCtx.plugins.enablePlugin(pluginId);
+          sendJson(res, 200, { ok: true, plugin, plugins: cordisCtx.plugins.listPublicPlugins() });
+          return;
+        }
+        if (pluginAction === 'disable' && method === 'POST') {
+          const plugin = await cordisCtx.plugins.disablePlugin(pluginId);
+          sendJson(res, 200, { ok: true, plugin, plugins: cordisCtx.plugins.listPublicPlugins() });
+          return;
+        }
+        if (pluginAction === 'config' && method === 'PUT') {
+          const body = await readJsonBody(req);
+          const nextCfg =
+            body && typeof body.config === 'object' && body.config !== null
+              ? (body.config as Record<string, unknown>)
+              : (body as Record<string, unknown>);
+          const plugin = await cordisCtx.plugins.updatePluginConfig(pluginId, nextCfg);
+          sendJson(res, 200, { ok: true, plugin, plugins: cordisCtx.plugins.listPublicPlugins() });
+          return;
+        }
+        if (pluginAction === 'reload' && method === 'POST') {
+          const plugin = await cordisCtx.plugins.reloadLocalPlugin(pluginId);
+          sendJson(res, 200, { ok: true, plugin, plugins: cordisCtx.plugins.listPublicPlugins() });
+          return;
+        }
+        if (!pluginAction && method === 'DELETE') {
+          const deleteFile = urlObj.searchParams.get('deleteFile') === 'true';
+          await cordisCtx.plugins.removeLocalPlugin(pluginId, deleteFile);
+          sendJson(res, 200, { ok: true, plugins: cordisCtx.plugins.listPublicPlugins() });
+          return;
+        }
       }
 
       // Match /api/providers/:id/sessions/... (archive / trash / restore / purge)

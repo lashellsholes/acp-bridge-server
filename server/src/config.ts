@@ -17,6 +17,10 @@ export const CONFIG_PATH =
   process.env.ACP_CONFIG_PATH || path.join(CONFIG_DIR, 'config.json');
 export const TOKEN_PATH =
   process.env.ACP_TOKEN_PATH || path.join(CONFIG_DIR, 'token');
+export const PLUGINS_DIR =
+  process.env.ACP_PLUGINS_DIR || path.join(CONFIG_DIR, 'plugins');
+export const PLUGINS_CONFIG_PATH =
+  process.env.ACP_PLUGINS_CONFIG_PATH || path.join(CONFIG_DIR, 'plugins.json');
 
 export const BUILTIN_PRESETS: PresetTemplate[] = [
   {

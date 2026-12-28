@@ -21,9 +21,13 @@ import {
   PublicProvider,
   StdioProvider,
 } from '../types';
+import { PluginsTab } from './PluginsTab';
+
+export type SettingsTabKey = 'providers' | 'plugins' | 'general';
 
 interface Props {
   open: boolean;
+  initialTab?: SettingsTabKey;
   onClose: () => void;
   providers: PublicProvider[];
   presets: PresetTemplate[];
@@ -154,6 +158,7 @@ function parseArgsText(text: string): string[] {
 
 export const SettingsModal: React.FC<Props> = ({
   open,
+  initialTab = 'providers',
   onClose,
   providers,
   presets,
@@ -163,7 +168,7 @@ export const SettingsModal: React.FC<Props> = ({
   onRefresh,
   onTokenChanged,
 }) => {
-  const [tab, setTab] = useState<'providers' | 'general'>('providers');
+  const [tab, setTab] = useState<SettingsTabKey>(initialTab);
   const [editor, setEditor] = useState<EditorState | null>(null);
   const [busyMsg, setBusyMsg] = useState<string>('');
   const [errorMsg, setErrorMsg] = useState<string>('');
@@ -180,6 +185,7 @@ export const SettingsModal: React.FC<Props> = ({
 
   React.useEffect(() => {
     if (open) {
+      setTab(initialTab);
       setAllowedCwdsText((settings.allowedCwds || []).join('\n'));
       setFavoriteCwdsText((settings.favoriteCwds || []).join('\n'));
       setPermPolicy(settings.permissionPolicy || 'ask');
@@ -187,7 +193,7 @@ export const SettingsModal: React.FC<Props> = ({
       setTokenInput(getSavedToken());
       setErrorMsg('');
     }
-  }, [open, settings]);
+  }, [open, initialTab, settings]);
 
   const sshCmd = useMemo(
     () =>
@@ -440,6 +446,12 @@ export const SettingsModal: React.FC<Props> = ({
             onClick={() => setTab('providers')}
           >
             服务列表（本地程序与直连接口）
+          </button>
+          <button
+            className={`tab-btn ${tab === 'plugins' ? 'active' : ''}`}
+            onClick={() => setTab('plugins')}
+          >
+            插件管理（Cordis）
           </button>
           <button
             className={`tab-btn ${tab === 'general' ? 'active' : ''}`}
@@ -897,6 +909,8 @@ export const SettingsModal: React.FC<Props> = ({
               </div>
             </div>
           )}
+
+          {tab === 'plugins' && <PluginsTab active={open && tab === 'plugins'} />}
 
           {tab === 'general' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>

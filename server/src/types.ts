@@ -28,6 +28,7 @@ export const DirectApiProviderSchema = z.object({
   toolsMode: z.enum(['chat-only', 'coding-agent']).default('coding-agent'),
   temperature: z.number().min(0).max(2).optional(),
   maxTokens: z.number().int().min(128).max(200000).optional(),
+  contextWindow: z.number().int().min(1024).max(10_000_000).optional(),
   defaultCwd: z.string().default(''),
   enabled: z.boolean().default(true),
   notes: z.string().optional().default(''),

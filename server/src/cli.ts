@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 import readline from 'node:readline';
-import { CONFIG_PATH, TOKEN_PATH, loadConfig, loadOrCreateToken } from './config.js';
+import { CONFIG_PATH, PLUGINS_DIR, TOKEN_PATH, loadConfig, loadOrCreateToken } from './config.js';
+import { createBridgeKernel } from './cordis/kernel.js';
 import { runDirectApiStdioServer } from './direct-api.js';
 import { createBridgeHttpServer } from './http-server.js';
-import { ProviderManager } from './manager.js';
 
 function parseArgs(argv: string[]) {
   const args: Record<string, string | boolean> = {};
@@ -216,21 +216,28 @@ Usage:
   const host = String(args.host || process.env.HOST || '127.0.0.1');
   const port = Number(args.port || process.env.PORT || 8787);
   const token = loadOrCreateToken();
-  const manager = new ProviderManager();
-  const server = createBridgeHttpServer(manager, { host, port, token });
+  const kernel = await createBridgeKernel();
+  const server = createBridgeHttpServer(kernel.manager, {
+    host,
+    port,
+    token,
+    cordisCtx: kernel.ctx,
+  });
 
   const shutdown = async (sig: string) => {
     console.log(`\nReceived ${sig}, shutting down gracefully...`);
     server.close();
-    await manager.stopAll();
+    await kernel.dispose();
     process.exit(0);
   };
   process.on('SIGINT', () => void shutdown('SIGINT'));
   process.on('SIGTERM', () => void shutdown('SIGTERM'));
 
+  const activePlugins = kernel.plugins.listPublicPlugins().filter((p) => p.state === 'active').length;
   server.listen(port, host, () => {
     console.log(`🚀 acp-bridge-server running at http://${host}:${port}`);
     console.log(`📄 Config : ${CONFIG_PATH}`);
+    console.log(`🧩 Plugins: ${PLUGINS_DIR} (${activePlugins} active via Cordis)`);
     console.log(`🔑 Token  : ${token} (saved at ${TOKEN_PATH})`);
     console.log(
       `🔗 SSH    : ssh -N -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -L 127.0.0.1:${port}:127.0.0.1:${port} user@your-vps`,

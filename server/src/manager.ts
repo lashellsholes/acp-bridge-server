@@ -1,4 +1,6 @@
 import { PROTOCOL_VERSION } from '@agentclientprotocol/sdk';
+import type { Context } from '@deepseek-ai/cordis';
+import type { AcpRpcContext } from './cordis/types.js';
 import {
   BUILTIN_PRESETS,
   loadConfig,
@@ -29,9 +31,15 @@ interface RuntimeSlot {
 export class ProviderManager {
   private config: AppConfig;
   private readonly runtimes = new Map<string, RuntimeSlot>();
+  private cordisCtx?: Context;
 
-  constructor() {
+  constructor(cordisCtx?: Context) {
     this.config = loadConfig();
+    this.cordisCtx = cordisCtx;
+  }
+
+  attachContext(ctx: Context): void {
+    this.cordisCtx = ctx;
   }
 
   getConfig(): AppConfig {
@@ -181,11 +189,26 @@ export class ProviderManager {
               return latest;
             },
             () => this.config.allowedCwds,
+            this.cordisCtx,
           );
     const unsubMsg = transport.onMessage((msg) => {
-      hub.publish('acp', msg);
+      if (this.cordisCtx && msg && typeof msg === 'object') {
+        const rpcCtx: AcpRpcContext = {
+          providerId: p.id,
+          providerKind: p.kind,
+          direction: 'outbound',
+          message: msg as Record<string, any>,
+          meta: {},
+        };
+        this.cordisCtx.acp.processOutbound(rpcCtx, () => {
+          hub.publish('acp', rpcCtx.message);
+        });
+      } else {
+        hub.publish('acp', msg);
+      }
     });
     const unsubDiag = transport.onDiag((ev) => {
+      this.cordisCtx?.acp.emitDiag(p.id, ev);
       hub.publish('diag', ev);
     });
     return { transport, hub, unsubMsg, unsubDiag };
@@ -223,28 +246,47 @@ export class ProviderManager {
     const p = this.getProviderRaw(id);
     if (!p) throw new Error(`Provider "${id}" 不存在`);
 
-    // Enforce workspace cwd allowlist on session/new, session/resume, session/load
-    if (msg && typeof msg === 'object') {
-      const m = msg as Record<string, any>;
-      if (
-        (m.method === 'session/new' || m.method === 'session/resume' || m.method === 'session/load') &&
-        m.params &&
-        typeof m.params === 'object' &&
-        typeof m.params.cwd === 'string'
-      ) {
-        m.params.cwd = validateAllowedCwd(m.params.cwd, this.config.allowedCwds);
+    const forward = async (payload: unknown) => {
+      // Enforce workspace cwd allowlist on session/new, session/resume, session/load
+      if (payload && typeof payload === 'object') {
+        const m = payload as Record<string, any>;
+        if (
+          (m.method === 'session/new' || m.method === 'session/resume' || m.method === 'session/load') &&
+          m.params &&
+          typeof m.params === 'object' &&
+          typeof m.params.cwd === 'string'
+        ) {
+          m.params.cwd = validateAllowedCwd(m.params.cwd, this.config.allowedCwds);
+        }
       }
+
+      let slot = this.runtimes.get(id);
+      if (!slot) {
+        slot = this.createSlot(p);
+        this.runtimes.set(id, slot);
+      }
+      if (!slot.transport.running) {
+        await slot.transport.start();
+      }
+      await slot.transport.send(payload);
+    };
+
+    if (this.cordisCtx && msg && typeof msg === 'object') {
+      const rpcCtx: AcpRpcContext = {
+        providerId: id,
+        providerKind: p.kind,
+        direction: 'inbound',
+        message: msg as Record<string, any>,
+        meta: {},
+      };
+      await this.cordisCtx.acp.processInbound(rpcCtx, () => forward(rpcCtx.message));
+      if (rpcCtx.cancelled) {
+        throw new Error(rpcCtx.cancelReason || '请求已被插件拦截');
+      }
+      return;
     }
 
-    let slot = this.runtimes.get(id);
-    if (!slot) {
-      slot = this.createSlot(p);
-      this.runtimes.set(id, slot);
-    }
-    if (!slot.transport.running) {
-      await slot.transport.start();
-    }
-    await slot.transport.send(msg);
+    await forward(msg);
   }
 
   async probeProvider(id: string): Promise<{
@@ -267,6 +309,7 @@ export class ProviderManager {
         : new DirectApiAcpTransport(
             () => p,
             () => this.config.allowedCwds,
+            this.cordisCtx,
           );
 
     const probeId = `probe_${Date.now()}`;
@@ -380,6 +423,9 @@ export class ProviderManager {
   private async fetchDirectApiModelsFromConfig(p: DirectApiProvider): Promise<string[]> {
     if (!p.baseUrl) throw new Error('请先填写 API Base URL');
     const apiKey = resolveDirectApiKey(p);
+    if (this.cordisCtx) {
+      return await this.cordisCtx.llm.listModels(p, apiKey);
+    }
     const base = p.baseUrl.replace(/\/+$/, '');
 
     if (p.apiFormat === 'gemini') {

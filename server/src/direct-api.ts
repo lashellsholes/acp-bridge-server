@@ -1,7 +1,4 @@
-import { exec } from 'node:child_process';
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import {
   Agent,
@@ -30,20 +27,15 @@ import {
   SetSessionConfigOptionResponse,
   ndJsonStream,
 } from '@agentclientprotocol/sdk';
+import { Context } from '@deepseek-ai/cordis';
 import { resolveDirectApiKey, validateAllowedCwd } from './config.js';
+import { AcpService } from './cordis/acp-service.js';
+import { LlmService } from './cordis/llm-service.js';
+import { ToolsService } from './cordis/tools-service.js';
+import type { LlmMessage, LlmToolCall, LlmUsage } from './cordis/types.js';
+import * as codingToolsPlugin from './plugins/coding-tools.js';
 import { AcpTransport } from './transport.js';
 import { DiagEvent, DirectApiProvider } from './types.js';
-
-interface ChatMsg {
-  role: 'system' | 'user' | 'assistant' | 'tool';
-  content: string;
-  tool_call_id?: string;
-  tool_calls?: Array<{
-    id: string;
-    type: 'function';
-    function: { name: string; arguments: string };
-  }>;
-}
 
 interface DirectSession {
   id: string;
@@ -52,196 +44,26 @@ interface DirectSession {
   toolsMode: 'chat-only' | 'coding-agent';
   title: string;
   updatedAt: string;
-  messages: ChatMsg[];
+  messages: LlmMessage[];
   activeAbort: AbortController | null;
 }
 
-interface ToolDef {
-  name: string;
-  description: string;
-  kind: 'read' | 'edit' | 'execute' | 'search';
-  mutating: boolean;
-  parameters: Record<string, unknown>;
-}
-
-const CODING_TOOLS: ToolDef[] = [
-  {
-    name: 'read_file',
-    description: 'Read UTF-8 text from a file within the workspace.',
-    kind: 'read',
-    mutating: false,
-    parameters: {
-      type: 'object',
-      properties: {
-        path: { type: 'string', description: 'Relative or absolute file path' },
-        start_line: { type: 'integer', description: 'Optional 1-based start line' },
-        end_line: { type: 'integer', description: 'Optional 1-based end line' },
-      },
-      required: ['path'],
-    },
-  },
-  {
-    name: 'list_dir',
-    description: 'List files and subdirectories in a directory.',
-    kind: 'search',
-    mutating: false,
-    parameters: {
-      type: 'object',
-      properties: {
-        path: { type: 'string', description: 'Directory path (defaults to workspace root)' },
-      },
-    },
-  },
-  {
-    name: 'search_files',
-    description: 'Search text across workspace files (up to 40 matches).',
-    kind: 'search',
-    mutating: false,
-    parameters: {
-      type: 'object',
-      properties: {
-        query: { type: 'string', description: 'Case-insensitive substring or regex pattern' },
-        path: { type: 'string', description: 'Optional subdirectory to search' },
-      },
-      required: ['query'],
-    },
-  },
-  {
-    name: 'write_file',
-    description: 'Create or overwrite a text file in the workspace.',
-    kind: 'edit',
-    mutating: true,
-    parameters: {
-      type: 'object',
-      properties: {
-        path: { type: 'string', description: 'File path to write' },
-        content: { type: 'string', description: 'Full file content' },
-      },
-      required: ['path', 'content'],
-    },
-  },
-  {
-    name: 'edit_file',
-    description: 'Replace an exact text block in an existing workspace file.',
-    kind: 'edit',
-    mutating: true,
-    parameters: {
-      type: 'object',
-      properties: {
-        path: { type: 'string', description: 'File path to edit' },
-        target: { type: 'string', description: 'Exact existing text to replace' },
-        replacement: { type: 'string', description: 'Replacement text' },
-      },
-      required: ['path', 'target', 'replacement'],
-    },
-  },
-  {
-    name: 'run_shell',
-    description: 'Run a shell command inside the workspace directory.',
-    kind: 'execute',
-    mutating: true,
-    parameters: {
-      type: 'object',
-      properties: {
-        command: { type: 'string', description: 'Shell command to execute' },
-      },
-      required: ['command'],
-    },
-  },
-];
-
-function resolveSafePath(sessionCwd: string, target: string, allowedCwds: string[]): string {
-  const full = path.isAbsolute(target) ? path.resolve(target) : path.resolve(sessionCwd, target);
-  // Ensure within sessionCwd or allowedCwds
-  const allowed = [sessionCwd, ...allowedCwds];
-  validateAllowedCwd(full, allowed);
-  return full;
-}
-
-function searchInDir(root: string, query: string, maxHits = 40): string[] {
-  const hits: string[] = [];
-  let re: RegExp;
-  try {
-    re = new RegExp(query, 'i');
-  } catch {
-    re = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
-  }
-
-  const skipDirs = new Set(['.git', 'node_modules', 'dist', 'build', '.venv', '__pycache__']);
-  const walk = (dir: string, depth: number) => {
-    if (depth > 6 || hits.length >= maxHits) return;
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const ent of entries) {
-      if (hits.length >= maxHits) break;
-      const full = path.join(dir, ent.name);
-      if (ent.isDirectory()) {
-        if (!skipDirs.has(ent.name)) walk(full, depth + 1);
-      } else if (ent.isFile()) {
-        try {
-          const st = fs.statSync(full);
-          if (st.size > 512 * 1024) continue;
-          const lines = fs.readFileSync(full, 'utf8').split('\n');
-          for (let i = 0; i < lines.length; i++) {
-            if (re.test(lines[i])) {
-              hits.push(`${path.relative(root, full)}:${i + 1}: ${lines[i].trim().slice(0, 180)}`);
-              if (hits.length >= maxHits) break;
-            }
-          }
-        } catch {
-          // binary or unreadable
-        }
-      }
-    }
-  };
-
-  walk(root, 0);
-  return hits;
-}
-
-async function execShellTool(command: string, cwd: string, signal: AbortSignal): Promise<string> {
-  return await new Promise<string>((resolve) => {
-    const child = exec(command, { cwd, timeout: 60000, maxBuffer: 2 * 1024 * 1024 }, (err, stdout, stderr) => {
-      const parts: string[] = [];
-      if (stdout) parts.push(stdout);
-      if (stderr) parts.push(`[stderr]\n${stderr}`);
-      if (err && (err as NodeJS.ErrnoException).code) {
-        parts.push(`[exit=${(err as NodeJS.ErrnoException).code}]`);
-      }
-      resolve(parts.join('\n').slice(0, 20000) || '(no output)');
-    });
-    const onAbort = () => {
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        // ignore
-      }
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-    child.once('exit', () => signal.removeEventListener('abort', onAbort));
-  });
-}
-
 function extractPromptText(prompt: PromptRequest['prompt']): string {
-  const parts: string[] = [];
-  for (const blk of prompt) {
-    if (blk.type === 'text') {
-      parts.push(blk.text);
-    } else if (blk.type === 'resource_link') {
-      parts.push(`[resource_link name=${blk.name} uri=${blk.uri}]`);
-    } else if (blk.type === 'resource' && 'text' in blk.resource && typeof blk.resource.text === 'string') {
-      parts.push(blk.resource.text);
+  const out: string[] = [];
+  for (const block of prompt || []) {
+    if (block.type === 'text') {
+      out.push(block.text);
+    } else if (block.type === 'resource' && 'text' in block.resource && block.resource.text) {
+      out.push(`\n[Resource ${block.resource.uri}]\n${block.resource.text}\n`);
+    } else if (block.type === 'resource_link') {
+      out.push(`[Resource Link: ${block.name} (${block.uri})]`);
     }
   }
-  return parts.join('\n');
+  return out.join('\n');
 }
 
 function buildConfigOptions(provider: DirectApiProvider, sess: DirectSession): SessionConfigOption[] {
-  const modelList = Array.from(new Set([provider.defaultModel, ...provider.models].filter(Boolean)));
+  const modelList = Array.from(new Set([provider.defaultModel, ...provider.models, sess.model].filter(Boolean)));
   return [
     {
       id: 'model',
@@ -265,22 +87,28 @@ function buildConfigOptions(provider: DirectApiProvider, sess: DirectSession): S
   ];
 }
 
-interface StreamTurnResult {
-  assistantText: string;
-  thoughtText: string;
-  toolCalls: Array<{ id: string; name: string; arguments: string }>;
-  usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number };
+function createStandaloneDirectContext(): Context {
+  const ctx = new Context();
+  ctx.plugin(AcpService);
+  ctx.plugin(LlmService);
+  ctx.plugin(ToolsService);
+  ctx.plugin(codingToolsPlugin);
+  return ctx;
 }
 
 export class DirectApiAgent implements Agent {
   private readonly sessions = new Map<string, DirectSession>();
+  private readonly ctx: Context;
 
   constructor(
     private readonly conn: AgentSideConnection,
     private readonly getProvider: () => DirectApiProvider,
     private readonly getAllowedCwds: () => string[],
     private readonly emitDiag?: (stream: 'stderr' | 'lifecycle', text: string) => void,
-  ) {}
+    cordisCtx?: Context,
+  ) {
+    this.ctx = cordisCtx ?? createStandaloneDirectContext();
+  }
 
   async initialize(_params: InitializeRequest): Promise<InitializeResponse> {
     const p = this.getProvider();
@@ -289,7 +117,7 @@ export class DirectApiAgent implements Agent {
       agentInfo: {
         name: `acp-bridge-direct:${p.id}`,
         title: p.name,
-        version: '0.1.0',
+        version: '0.2.0',
       },
       agentCapabilities: {
         loadSession: true,
@@ -434,45 +262,98 @@ export class DirectApiAgent implements Agent {
       for (let step = 0; step < maxSteps; step++) {
         if (abort.signal.aborted) return { stopReason: 'cancelled' };
 
-        let turn: StreamTurnResult;
-        if (p.apiFormat === 'anthropic') {
-          turn = await this.runAnthropicStream(p, apiKey, sess, abort.signal);
-        } else if (p.apiFormat === 'gemini') {
-          turn = await this.runGeminiStream(p, apiKey, sess, abort.signal);
-        } else {
-          turn = await this.runOpenAiStream(p, apiKey, sess, abort.signal);
+        const contextWindow = this.ctx.llm.getContextWindow(sess.model, p.contextWindow);
+        const availableTools =
+          sess.toolsMode === 'coding-agent' ? this.ctx.tools.listDefinitions() : [];
+
+        // Allow Phase 2 context plugins to assemble system prompt, prune/compact history, or adjust tools
+        const assembled = await this.ctx.waterfall(
+          'context/assemble',
+          {
+            provider: p,
+            sessionId: sess.id,
+            cwd: sess.cwd,
+            model: sess.model,
+            toolsMode: sess.toolsMode,
+            systemPrompt: p.systemPrompt || '',
+            messages: sess.messages,
+            tools: availableTools,
+            contextWindow,
+            step,
+          },
+          async () => ({
+            systemPrompt: p.systemPrompt || '',
+            messages: sess.messages,
+            tools: availableTools,
+          }),
+        );
+
+        let assistantText = '';
+        const toolCalls: LlmToolCall[] = [];
+        let usage: LlmUsage | undefined;
+
+        const stream = this.ctx.llm.stream({
+          provider: p,
+          apiKey,
+          model: sess.model,
+          systemPrompt: assembled.systemPrompt,
+          messages: assembled.messages,
+          tools: assembled.tools,
+          temperature: p.temperature,
+          maxTokens: p.maxTokens,
+          signal: abort.signal,
+          sessionId: sess.id,
+        });
+
+        for await (const chunk of stream) {
+          if (abort.signal.aborted) return { stopReason: 'cancelled' };
+          if (chunk.type === 'thought-delta') {
+            await this.conn.sessionUpdate({
+              sessionId: sess.id,
+              update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: chunk.text } },
+            });
+          } else if (chunk.type === 'text-delta') {
+            assistantText += chunk.text;
+            await this.conn.sessionUpdate({
+              sessionId: sess.id,
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: chunk.text } },
+            });
+          } else if (chunk.type === 'tool-call') {
+            toolCalls.push(chunk.toolCall);
+          } else if (chunk.type === 'usage') {
+            usage = chunk.usage;
+          }
         }
 
         if (abort.signal.aborted) return { stopReason: 'cancelled' };
 
-        if (turn.usage && (turn.usage.totalTokens || turn.usage.inputTokens)) {
-          const used = turn.usage.totalTokens ?? ((turn.usage.inputTokens || 0) + (turn.usage.outputTokens || 0));
+        if (usage && (usage.totalTokens || usage.inputTokens)) {
+          const used = usage.totalTokens ?? ((usage.inputTokens || 0) + (usage.outputTokens || 0));
           await this.conn.sessionUpdate({
             sessionId: sess.id,
-            update: { sessionUpdate: 'usage_update', used, size: 128000 },
+            update: { sessionUpdate: 'usage_update', used, size: contextWindow },
           });
         }
 
-        if (turn.toolCalls.length === 0 || sess.toolsMode !== 'coding-agent') {
-          sess.messages.push({ role: 'assistant', content: turn.assistantText });
+        if (toolCalls.length === 0 || sess.toolsMode !== 'coding-agent') {
+          sess.messages.push({ role: 'assistant', content: assistantText });
           sess.updatedAt = new Date().toISOString();
           return { stopReason: 'end_turn' };
         }
 
-        // Persist assistant tool-call turn & execute tools sequentially
         sess.messages.push({
           role: 'assistant',
-          content: turn.assistantText || '',
-          tool_calls: turn.toolCalls.map((tc) => ({
+          content: assistantText || '',
+          tool_calls: toolCalls.map((tc) => ({
             id: tc.id,
             type: 'function',
             function: { name: tc.name, arguments: tc.arguments },
           })),
         });
 
-        for (const tc of turn.toolCalls) {
+        for (const tc of toolCalls) {
           if (abort.signal.aborted) return { stopReason: 'cancelled' };
-          const output = await this.executeToolWithPermission(sess, tc, abort.signal);
+          const output = await this.executeToolWithPermission(p.id, sess, tc, abort.signal);
           sess.messages.push({
             role: 'tool',
             tool_call_id: tc.id,
@@ -494,11 +375,13 @@ export class DirectApiAgent implements Agent {
   }
 
   private async executeToolWithPermission(
+    providerId: string,
     sess: DirectSession,
-    tc: { id: string; name: string; arguments: string },
+    tc: LlmToolCall,
     signal: AbortSignal,
   ): Promise<string> {
-    const def = CODING_TOOLS.find((t) => t.name === tc.name);
+    const registered = this.ctx.tools.get(tc.name);
+    const def = registered?.definition;
     let parsedArgs: Record<string, unknown> = {};
     try {
       parsedArgs = JSON.parse(tc.arguments || '{}');
@@ -520,526 +403,98 @@ export class DirectApiAgent implements Agent {
     });
 
     if (def?.mutating) {
-      const perm = await this.conn.requestPermission({
-        sessionId: sess.id,
-        toolCall: {
+      const options = [
+        { optionId: 'allow_once', name: '允许本次', kind: 'allow_once' as const },
+        { optionId: 'reject_once', name: '拒绝本次', kind: 'reject_once' as const },
+      ];
+      const decision = await this.ctx.acp.evaluatePermission(
+        {
+          providerId,
+          sessionId: sess.id,
           toolCallId: tc.id,
+          toolName: tc.name,
           title,
           kind: def.kind,
-          status: 'pending',
+          mutating: def.mutating,
           rawInput: parsedArgs,
+          options,
         },
-        options: [
-          { optionId: 'allow_once', name: '允许本次', kind: 'allow_once' },
-          { optionId: 'reject_once', name: '拒绝本次', kind: 'reject_once' },
-        ],
-      });
+        async () => {
+          const perm = await this.conn.requestPermission({
+            sessionId: sess.id,
+            toolCall: {
+              toolCallId: tc.id,
+              title,
+              kind: def.kind,
+              status: 'pending',
+              rawInput: parsedArgs,
+            },
+            options,
+          });
+          const approved =
+            perm.outcome.outcome === 'selected' && perm.outcome.optionId.startsWith('allow');
+          return approved
+            ? { outcome: 'allow', optionId: perm.outcome.outcome === 'selected' ? perm.outcome.optionId : 'allow_once' }
+            : { outcome: 'reject', reason: 'User rejected permission' };
+        },
+      );
 
-      const approved =
-        perm.outcome.outcome === 'selected' && perm.outcome.optionId.startsWith('allow');
-      if (!approved) {
+      if (decision.outcome !== 'allow') {
+        const rejectReason = decision.reason || 'User rejected permission';
         await this.conn.sessionUpdate({
           sessionId: sess.id,
           update: {
             sessionUpdate: 'tool_call_update',
             toolCallId: tc.id,
             status: 'failed',
-            rawOutput: { error: 'User rejected permission' },
+            rawOutput: { error: rejectReason },
           },
         });
-        return 'Error: User rejected permission for this tool call.';
+        return `Error: ${rejectReason}`;
       }
+
       await this.conn.sessionUpdate({
         sessionId: sess.id,
         update: { sessionUpdate: 'tool_call_update', toolCallId: tc.id, status: 'in_progress' },
       });
     }
 
-    try {
-      const result = await this.runLocalTool(sess, tc.name, parsedArgs, signal);
+    const execResult = await this.ctx.tools.execute({
+      providerId,
+      sessionId: sess.id,
+      cwd: sess.cwd,
+      allowedCwds: this.getAllowedCwds(),
+      toolCallId: tc.id,
+      toolName: tc.name,
+      args: parsedArgs,
+      signal,
+      meta: {},
+    });
+
+    if (execResult.ok) {
       await this.conn.sessionUpdate({
         sessionId: sess.id,
         update: {
           sessionUpdate: 'tool_call_update',
           toolCallId: tc.id,
           status: 'completed',
-          content: [{ type: 'content', content: { type: 'text', text: result.slice(0, 4000) } }],
-          rawOutput: { text: result.slice(0, 4000) },
+          content: [{ type: 'content', content: { type: 'text', text: execResult.output.slice(0, 4000) } }],
+          rawOutput: { text: execResult.output.slice(0, 4000) },
         },
       });
-      return result;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      await this.conn.sessionUpdate({
-        sessionId: sess.id,
-        update: {
-          sessionUpdate: 'tool_call_update',
-          toolCallId: tc.id,
-          status: 'failed',
-          rawOutput: { error: msg },
-        },
-      });
-      return `Error: ${msg}`;
-    }
-  }
-
-  private async runLocalTool(
-    sess: DirectSession,
-    name: string,
-    args: Record<string, unknown>,
-    signal: AbortSignal,
-  ): Promise<string> {
-    const allowedCwds = this.getAllowedCwds();
-    if (name === 'read_file') {
-      const target = resolveSafePath(sess.cwd, String(args.path || ''), allowedCwds);
-      const raw = fs.readFileSync(target, 'utf8');
-      const lines = raw.split('\n');
-      const start = Math.max(1, Number(args.start_line || 1));
-      const end = Math.min(lines.length, Number(args.end_line || start + 240));
-      return lines
-        .slice(start - 1, end)
-        .map((l, idx) => `${start + idx}: ${l}`)
-        .join('\n')
-        .slice(0, 20000);
-    }
-    if (name === 'list_dir') {
-      const target = resolveSafePath(sess.cwd, String(args.path || '.'), allowedCwds);
-      const ents = fs.readdirSync(target, { withFileTypes: true });
-      return ents
-        .slice(0, 200)
-        .map((e) => (e.isDirectory() ? `${e.name}/` : e.name))
-        .join('\n');
-    }
-    if (name === 'search_files') {
-      const root = resolveSafePath(sess.cwd, String(args.path || '.'), allowedCwds);
-      const hits = searchInDir(root, String(args.query || ''), 40);
-      return hits.length ? hits.join('\n') : '(no matches)';
-    }
-    if (name === 'write_file') {
-      const target = resolveSafePath(sess.cwd, String(args.path || ''), allowedCwds);
-      fs.mkdirSync(path.dirname(target), { recursive: true });
-      fs.writeFileSync(target, String(args.content ?? ''), 'utf8');
-      return `Wrote ${target} (${String(args.content ?? '').length} chars)`;
-    }
-    if (name === 'edit_file') {
-      const target = resolveSafePath(sess.cwd, String(args.path || ''), allowedCwds);
-      const oldTxt = fs.readFileSync(target, 'utf8');
-      const needle = String(args.target ?? '');
-      if (!needle || !oldTxt.includes(needle)) {
-        throw new Error(`Target snippet not found in ${target}`);
-      }
-      const nextTxt = oldTxt.replace(needle, String(args.replacement ?? ''));
-      fs.writeFileSync(target, nextTxt, 'utf8');
-      return `Updated ${target}`;
-    }
-    if (name === 'run_shell') {
-      return await execShellTool(String(args.command || ''), sess.cwd, signal);
-    }
-    throw new Error(`Unknown tool: ${name}`);
-  }
-
-  private async runOpenAiStream(
-    p: DirectApiProvider,
-    apiKey: string,
-    sess: DirectSession,
-    signal: AbortSignal,
-  ): Promise<StreamTurnResult> {
-    const base = p.baseUrl.replace(/\/+$/, '');
-    const url = base.endsWith('/chat/completions') ? base : `${base}/chat/completions`;
-    const messages: ChatMsg[] = [];
-    if (p.systemPrompt?.trim()) {
-      messages.push({
-        role: 'system',
-        content: `${p.systemPrompt.trim()}\nWorkspace directory: ${sess.cwd}`,
-      });
-    }
-    messages.push(...sess.messages);
-
-    const body: Record<string, unknown> = {
-      model: sess.model,
-      messages,
-      stream: true,
-      stream_options: { include_usage: true },
-    };
-    if (p.temperature !== undefined) body.temperature = p.temperature;
-    if (p.maxTokens !== undefined) body.max_tokens = p.maxTokens;
-    if (sess.toolsMode === 'coding-agent') {
-      body.tools = CODING_TOOLS.map((t) => ({
-        type: 'function',
-        function: { name: t.name, description: t.description, parameters: t.parameters },
-      }));
+      return execResult.output;
     }
 
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
-
-    const resp = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal });
-    if (!resp.ok) {
-      const errTxt = await resp.text().catch(() => '');
-      throw new Error(`API HTTP ${resp.status}: ${errTxt.slice(0, 400)}`);
-    }
-
-    let assistantText = '';
-    let thoughtText = '';
-    let usage: StreamTurnResult['usage'];
-    const tcMap = new Map<number, { id: string; name: string; arguments: string }>();
-
-    const ct = resp.headers.get('content-type') || '';
-    if (!ct.includes('text/event-stream') && !resp.body) {
-      const j = (await resp.json()) as Record<string, any>;
-      const msg = j.choices?.[0]?.message || {};
-      if (msg.reasoning_content) {
-        thoughtText = String(msg.reasoning_content);
-        await this.conn.sessionUpdate({
-          sessionId: sess.id,
-          update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: thoughtText } },
-        });
-      }
-      if (msg.content) {
-        assistantText = String(msg.content);
-        await this.conn.sessionUpdate({
-          sessionId: sess.id,
-          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: assistantText } },
-        });
-      }
-      const calls = Array.isArray(msg.tool_calls)
-        ? msg.tool_calls.map((c: any) => ({
-            id: String(c.id || crypto.randomUUID()),
-            name: String(c.function?.name || ''),
-            arguments: String(c.function?.arguments || '{}'),
-          }))
-        : [];
-      return { assistantText, thoughtText, toolCalls: calls };
-    }
-
-    const reader = resp.body!.getReader();
-    const decoder = new TextDecoder();
-    let buf = '';
-
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      const lines = buf.split('\n');
-      buf = lines.pop() ?? '';
-
-      for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line || !line.startsWith('data:')) continue;
-        const payload = line.slice(5).trim();
-        if (payload === '[DONE]') continue;
-        let chunk: any;
-        try {
-          chunk = JSON.parse(payload);
-        } catch {
-          continue;
-        }
-        if (chunk.usage) {
-          usage = {
-            inputTokens: chunk.usage.prompt_tokens,
-            outputTokens: chunk.usage.completion_tokens,
-            totalTokens: chunk.usage.total_tokens,
-          };
-        }
-        const delta = chunk.choices?.[0]?.delta;
-        if (!delta) continue;
-
-        const rText = delta.reasoning_content ?? delta.reasoning;
-        if (typeof rText === 'string' && rText.length > 0) {
-          thoughtText += rText;
-          await this.conn.sessionUpdate({
-            sessionId: sess.id,
-            update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: rText } },
-          });
-        }
-        if (typeof delta.content === 'string' && delta.content.length > 0) {
-          assistantText += delta.content;
-          await this.conn.sessionUpdate({
-            sessionId: sess.id,
-            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: delta.content } },
-          });
-        }
-        if (Array.isArray(delta.tool_calls)) {
-          for (const tcDelta of delta.tool_calls) {
-            const idx = Number(tcDelta.index ?? 0);
-            const cur = tcMap.get(idx) ?? {
-              id: tcDelta.id || `tc_${Date.now()}_${idx}`,
-              name: '',
-              arguments: '',
-            };
-            if (tcDelta.id) cur.id = tcDelta.id;
-            if (tcDelta.function?.name) cur.name += tcDelta.function.name;
-            if (tcDelta.function?.arguments) cur.arguments += tcDelta.function.arguments;
-            tcMap.set(idx, cur);
-          }
-        }
-      }
-    }
-
-    return {
-      assistantText,
-      thoughtText,
-      toolCalls: Array.from(tcMap.values()).filter((t) => t.name),
-      usage,
-    };
-  }
-
-  private async runAnthropicStream(
-    p: DirectApiProvider,
-    apiKey: string,
-    sess: DirectSession,
-    signal: AbortSignal,
-  ): Promise<StreamTurnResult> {
-    const base = p.baseUrl.replace(/\/+$/, '');
-    const url = base.endsWith('/v1/messages') ? base : `${base}/v1/messages`;
-
-    const anthMsgs: Array<{ role: 'user' | 'assistant'; content: unknown }> = [];
-    for (const m of sess.messages) {
-      if (m.role === 'user') {
-        anthMsgs.push({ role: 'user', content: m.content });
-      } else if (m.role === 'assistant') {
-        const blocks: unknown[] = [];
-        if (m.content) blocks.push({ type: 'text', text: m.content });
-        if (m.tool_calls) {
-          for (const tc of m.tool_calls) {
-            let inp: unknown = {};
-            try {
-              inp = JSON.parse(tc.function.arguments || '{}');
-            } catch {
-              inp = {};
-            }
-            blocks.push({ type: 'tool_use', id: tc.id, name: tc.function.name, input: inp });
-          }
-        }
-        anthMsgs.push({ role: 'assistant', content: blocks.length ? blocks : '' });
-      } else if (m.role === 'tool') {
-        anthMsgs.push({
-          role: 'user',
-          content: [{ type: 'tool_result', tool_use_id: m.tool_call_id, content: m.content }],
-        });
-      }
-    }
-
-    const body: Record<string, unknown> = {
-      model: sess.model,
-      max_tokens: p.maxTokens ?? 8192,
-      system: `${p.systemPrompt || ''}\nWorkspace directory: ${sess.cwd}`.trim(),
-      messages: anthMsgs,
-      stream: true,
-    };
-    if (sess.toolsMode === 'coding-agent') {
-      body.tools = CODING_TOOLS.map((t) => ({
-        name: t.name,
-        description: t.description,
-        input_schema: t.parameters,
-      }));
-    }
-
-    const resp = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'anthropic-version': '2023-06-01',
-        ...(apiKey ? { 'x-api-key': apiKey } : {}),
+    await this.conn.sessionUpdate({
+      sessionId: sess.id,
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: tc.id,
+        status: 'failed',
+        rawOutput: { error: execResult.error || execResult.output },
       },
-      body: JSON.stringify(body),
-      signal,
     });
-    if (!resp.ok) {
-      const errTxt = await resp.text().catch(() => '');
-      throw new Error(`Anthropic HTTP ${resp.status}: ${errTxt.slice(0, 400)}`);
-    }
-
-    let assistantText = '';
-    let thoughtText = '';
-    const tcMap = new Map<number, { id: string; name: string; arguments: string }>();
-    let inputTokens = 0;
-    let outputTokens = 0;
-
-    const reader = resp.body!.getReader();
-    const decoder = new TextDecoder();
-    let buf = '';
-
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      const lines = buf.split('\n');
-      buf = lines.pop() ?? '';
-
-      for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line.startsWith('data:')) continue;
-        let ev: any;
-        try {
-          ev = JSON.parse(line.slice(5).trim());
-        } catch {
-          continue;
-        }
-        if (ev.type === 'message_start' && ev.message?.usage) {
-          inputTokens = ev.message.usage.input_tokens || 0;
-        } else if (ev.type === 'message_delta' && ev.usage) {
-          outputTokens = ev.usage.output_tokens || 0;
-        } else if (ev.type === 'content_block_start' && ev.content_block?.type === 'tool_use') {
-          tcMap.set(Number(ev.index), {
-            id: String(ev.content_block.id || crypto.randomUUID()),
-            name: String(ev.content_block.name || ''),
-            arguments: '',
-          });
-        } else if (ev.type === 'content_block_delta') {
-          const d = ev.delta || {};
-          if (d.type === 'thinking_delta' && d.thinking) {
-            thoughtText += d.thinking;
-            await this.conn.sessionUpdate({
-              sessionId: sess.id,
-              update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: d.thinking } },
-            });
-          } else if (d.type === 'text_delta' && d.text) {
-            assistantText += d.text;
-            await this.conn.sessionUpdate({
-              sessionId: sess.id,
-              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: d.text } },
-            });
-          } else if (d.type === 'input_json_delta' && d.partial_json) {
-            const cur = tcMap.get(Number(ev.index));
-            if (cur) cur.arguments += d.partial_json;
-          }
-        }
-      }
-    }
-
-    return {
-      assistantText,
-      thoughtText,
-      toolCalls: Array.from(tcMap.values()).filter((t) => t.name),
-      usage: { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens },
-    };
-  }
-
-  private async runGeminiStream(
-    p: DirectApiProvider,
-    apiKey: string,
-    sess: DirectSession,
-    signal: AbortSignal,
-  ): Promise<StreamTurnResult> {
-    const base = p.baseUrl.replace(/\/+$/, '');
-    const modelPath = sess.model.startsWith('models/') ? sess.model : `models/${sess.model}`;
-    const url = `${base}/v1beta/${modelPath}:streamGenerateContent?alt=sse${apiKey ? `&key=${encodeURIComponent(apiKey)}` : ''}`;
-
-    const contents: Array<{ role: string; parts: unknown[] }> = [];
-    for (const m of sess.messages) {
-      if (m.role === 'user') {
-        contents.push({ role: 'user', parts: [{ text: m.content }] });
-      } else if (m.role === 'assistant') {
-        const parts: unknown[] = [];
-        if (m.content) parts.push({ text: m.content });
-        if (m.tool_calls) {
-          for (const tc of m.tool_calls) {
-            let argsObj: unknown = {};
-            try {
-              argsObj = JSON.parse(tc.function.arguments || '{}');
-            } catch {
-              argsObj = {};
-            }
-            parts.push({ functionCall: { name: tc.function.name, args: argsObj } });
-          }
-        }
-        contents.push({ role: 'model', parts });
-      } else if (m.role === 'tool') {
-        contents.push({
-          role: 'user',
-          parts: [{ functionResponse: { name: m.tool_call_id || 'tool', response: { output: m.content } } }],
-        });
-      }
-    }
-
-    const body: Record<string, unknown> = {
-      contents,
-      systemInstruction: {
-        parts: [{ text: `${p.systemPrompt || ''}\nWorkspace directory: ${sess.cwd}`.trim() }],
-      },
-    };
-    if (sess.toolsMode === 'coding-agent') {
-      body.tools = [
-        {
-          functionDeclarations: CODING_TOOLS.map((t) => ({
-            name: t.name,
-            description: t.description,
-            parameters: t.parameters,
-          })),
-        },
-      ];
-    }
-
-    const resp = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal,
-    });
-    if (!resp.ok) {
-      const errTxt = await resp.text().catch(() => '');
-      throw new Error(`Gemini HTTP ${resp.status}: ${errTxt.slice(0, 400)}`);
-    }
-
-    let assistantText = '';
-    let thoughtText = '';
-    const toolCalls: Array<{ id: string; name: string; arguments: string }> = [];
-    let usage: StreamTurnResult['usage'];
-
-    const reader = resp.body!.getReader();
-    const decoder = new TextDecoder();
-    let buf = '';
-
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      const lines = buf.split('\n');
-      buf = lines.pop() ?? '';
-
-      for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line.startsWith('data:')) continue;
-        let ev: any;
-        try {
-          ev = JSON.parse(line.slice(5).trim());
-        } catch {
-          continue;
-        }
-        if (ev.usageMetadata) {
-          usage = {
-            inputTokens: ev.usageMetadata.promptTokenCount,
-            outputTokens: ev.usageMetadata.candidatesTokenCount,
-            totalTokens: ev.usageMetadata.totalTokenCount,
-          };
-        }
-        const parts = ev.candidates?.[0]?.content?.parts || [];
-        for (const part of parts) {
-          if (part.thought && typeof part.text === 'string') {
-            thoughtText += part.text;
-            await this.conn.sessionUpdate({
-              sessionId: sess.id,
-              update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: part.text } },
-            });
-          } else if (typeof part.text === 'string' && part.text.length > 0) {
-            assistantText += part.text;
-            await this.conn.sessionUpdate({
-              sessionId: sess.id,
-              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: part.text } },
-            });
-          } else if (part.functionCall) {
-            toolCalls.push({
-              id: `gem_${Date.now()}_${toolCalls.length}`,
-              name: String(part.functionCall.name || ''),
-              arguments: JSON.stringify(part.functionCall.args || {}),
-            });
-          }
-        }
-      }
-    }
-
-    return { assistantText, thoughtText, toolCalls, usage };
+    return execResult.output;
   }
 }
 
@@ -1057,6 +512,7 @@ export class DirectApiAcpTransport implements AcpTransport {
   constructor(
     private readonly getProvider: () => DirectApiProvider,
     private readonly getAllowedCwds: () => string[],
+    private readonly cordisCtx?: Context,
   ) {}
 
   get running(): boolean {
@@ -1086,8 +542,12 @@ export class DirectApiAcpTransport implements AcpTransport {
 
     new AgentSideConnection(
       (conn) =>
-        new DirectApiAgent(conn, this.getProvider, this.getAllowedCwds, (s, t) =>
-          this.emitDiag(s, t),
+        new DirectApiAgent(
+          conn,
+          this.getProvider,
+          this.getAllowedCwds,
+          (s, t) => this.emitDiag(s, t),
+          this.cordisCtx,
         ),
       { readable: inbound.readable, writable: outbound.writable },
     );
@@ -1154,6 +614,7 @@ export async function runDirectApiStdioServer(
   provider: DirectApiProvider,
   allowedCwds: string[],
 ): Promise<void> {
+  const ctx = createStandaloneDirectContext();
   const stream = ndJsonStream(
     Writable.toWeb(process.stdout) as WritableStream<Uint8Array>,
     Readable.toWeb(process.stdin) as ReadableStream<Uint8Array>,
@@ -1165,8 +626,13 @@ export async function runDirectApiStdioServer(
         () => provider,
         () => allowedCwds,
         (_s, text) => process.stderr.write(`${text}\n`),
+        ctx,
       ),
     stream,
   );
-  await conn.closed;
+  try {
+    await conn.closed;
+  } finally {
+    await ctx.fiber.dispose();
+  }
 }

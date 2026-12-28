@@ -11,6 +11,7 @@ import {
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
+  Puzzle,
   RefreshCw,
   RotateCcw,
   Settings,
@@ -24,7 +25,7 @@ import { HttpAcpClient, tryAutoApprovePermission } from './acp-client';
 import { api, getSavedToken, saveToken } from './api';
 import { ChatView } from './components/ChatView';
 import { DiagnosticsDrawer } from './components/DiagnosticsDrawer';
-import { SettingsModal } from './components/SettingsModal';
+import { SettingsModal, SettingsTabKey } from './components/SettingsModal';
 import {
   AppSettings,
   ChatTurnItem,
@@ -235,6 +236,11 @@ export function App() {
   const [diagOpen, setDiagOpen] = useState<boolean>(false);
   const [diagEvents, setDiagEvents] = useState<DiagEvent[]>([]);
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTabKey>('providers');
+  const openSettings = (tab: SettingsTabKey = 'providers') => {
+    setSettingsTab(tab);
+    setSettingsOpen(true);
+  };
 
   const clientRef = useRef<HttpAcpClient | null>(null);
   const activeSessionRef = useRef<string | null>(null);
@@ -1179,7 +1185,14 @@ export function App() {
               </button>
               <button
                 className="icon-btn"
-                onClick={() => setSettingsOpen(true)}
+                onClick={() => openSettings('plugins')}
+                title="插件管理（Cordis）"
+              >
+                <Puzzle size={17} />
+              </button>
+              <button
+                className="icon-btn"
+                onClick={() => openSettings('providers')}
                 title="设置与服务管理"
               >
                 <Settings size={17} />
@@ -1407,9 +1420,16 @@ export function App() {
             </div>
 
             <div className="sidebar-foot">
-              <button className="sidebar-foot-btn" onClick={() => setSettingsOpen(true)}>
+              <button className="sidebar-foot-btn" onClick={() => openSettings('providers')}>
                 <Settings size={15} />
                 <span>设置与服务管理</span>
+              </button>
+              <button
+                className="icon-btn"
+                onClick={() => openSettings('plugins')}
+                title="插件管理（Cordis）"
+              >
+                <Puzzle size={16} />
               </button>
               <button
                 className="icon-btn"
@@ -1557,6 +1577,7 @@ export function App() {
 
       <SettingsModal
         open={settingsOpen}
+        initialTab={settingsTab}
         onClose={() => setSettingsOpen(false)}
         providers={providers}
         presets={presets}

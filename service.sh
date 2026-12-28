@@ -52,12 +52,17 @@ start() {
 }
 
 stop() {
+  local pid=""
   if is_running; then
-    local pid
     pid="$(cat "$PID_FILE")"
+  else
+    pid="$(pgrep -n -f "$ROOT_DIR/server/dist/cli.js" || true)"
+  fi
+
+  if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
     echo "🛑 正在停止 acp-bridge-server (PID=$pid)..."
     kill "$pid" 2>/dev/null || true
-    for _ in $(seq 1 20); do
+    for _ in $(seq 1 25); do
       kill -0 "$pid" 2>/dev/null || break
       sleep 0.2
     done

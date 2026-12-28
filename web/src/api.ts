@@ -1,4 +1,13 @@
-import { AppSettings, PresetTemplate, ProbeResult, PublicProvider, SessionStateRecord } from './types';
+import {
+  AppSettings,
+  AuditLogEntry,
+  PluginPublicRecord,
+  PluginsListResponse,
+  PresetTemplate,
+  ProbeResult,
+  PublicProvider,
+  SessionStateRecord,
+} from './types';
 
 const TOKEN_STORAGE_KEY = 'acp_bridge_token';
 
@@ -114,4 +123,52 @@ export const api = {
       `/api/providers/${encodeURIComponent(providerId)}/sessions/empty-trash`,
       { method: 'POST', body: JSON.stringify({}) },
     ),
+  getPlugins: () => apiFetch<PluginsListResponse>('/api/plugins'),
+  scanPlugins: () =>
+    apiFetch<{ ok: boolean; plugins: PluginPublicRecord[] }>('/api/plugins/scan', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  createStarterPlugin: (id: string, displayName?: string) =>
+    apiFetch<{ ok: boolean; plugin: PluginPublicRecord; plugins: PluginPublicRecord[] }>(
+      '/api/plugins/create-starter',
+      { method: 'POST', body: JSON.stringify({ id, displayName }) },
+    ),
+  installLocalPlugin: (filePath: string) =>
+    apiFetch<{ ok: boolean; plugin: PluginPublicRecord; plugins: PluginPublicRecord[] }>(
+      '/api/plugins/install-local',
+      { method: 'POST', body: JSON.stringify({ filePath }) },
+    ),
+  enablePlugin: (id: string) =>
+    apiFetch<{ ok: boolean; plugin: PluginPublicRecord; plugins: PluginPublicRecord[] }>(
+      `/api/plugins/${encodeURIComponent(id)}/enable`,
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
+  disablePlugin: (id: string) =>
+    apiFetch<{ ok: boolean; plugin: PluginPublicRecord; plugins: PluginPublicRecord[] }>(
+      `/api/plugins/${encodeURIComponent(id)}/disable`,
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
+  updatePluginConfig: (id: string, config: Record<string, unknown>) =>
+    apiFetch<{ ok: boolean; plugin: PluginPublicRecord; plugins: PluginPublicRecord[] }>(
+      `/api/plugins/${encodeURIComponent(id)}/config`,
+      { method: 'PUT', body: JSON.stringify({ config }) },
+    ),
+  reloadPlugin: (id: string) =>
+    apiFetch<{ ok: boolean; plugin: PluginPublicRecord; plugins: PluginPublicRecord[] }>(
+      `/api/plugins/${encodeURIComponent(id)}/reload`,
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
+  deletePlugin: (id: string, deleteFile = false) =>
+    apiFetch<{ ok: boolean; plugins: PluginPublicRecord[] }>(
+      `/api/plugins/${encodeURIComponent(id)}?deleteFile=${deleteFile ? 'true' : 'false'}`,
+      { method: 'DELETE' },
+    ),
+  getAuditLogs: (limit = 60) =>
+    apiFetch<{ active: boolean; entries: AuditLogEntry[] }>(`/api/plugins/audit-logs?limit=${limit}`),
+  clearAuditLogs: () =>
+    apiFetch<{ ok: boolean; active: boolean; entries: AuditLogEntry[] }>('/api/plugins/audit-logs/clear', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
 };
