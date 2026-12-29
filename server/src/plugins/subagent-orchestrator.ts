@@ -1,6 +1,15 @@
 import type { Context } from '@deepseek-ai/cordis';
 import { z } from 'zod';
-import type { BridgePluginMeta, PluginConfigField } from '../cordis/types.js';
+import {
+  classifyPermissionOption,
+  isPermissionRequestMutating,
+} from '../cordis/acp-service.js';
+import type {
+  BridgePluginMeta,
+  PluginConfigField,
+  SubagentRunRecord,
+  ToolExecutionContext,
+} from '../cordis/types.js';
 
 export const id = 'builtin:subagent-orchestrator';
 export const name = 'builtin:subagent-orchestrator';
@@ -61,6 +70,20 @@ export const configFields: PluginConfigField[] = [
 export function apply(ctx: Context, rawConfig?: Partial<SubagentOrchestratorConfig>) {
   const cfg = Config.parse(rawConfig ?? {});
 
+  const assertNotInSubagent = (execCtx: { toolName: string; meta: Record<string, unknown> }) => {
+    if (execCtx.meta?.subagent === true) {
+      throw new Error(`Subagents are not permitted to invoke "${execCtx.toolName}"`);
+    }
+  };
+
+  const isOwnedBySession = (run: SubagentRunRecord, execCtx: ToolExecutionContext): boolean =>
+    Boolean(
+      execCtx.providerId &&
+        execCtx.sessionId &&
+        run.parentProviderId === execCtx.providerId &&
+        run.parentSessionId === execCtx.sessionId,
+    );
+
   ctx.effect(() => {
     ctx.subagents.configure(cfg);
     return () => {
@@ -76,7 +99,7 @@ export function apply(ctx: Context, rawConfig?: Partial<SubagentOrchestratorConf
         description:
           'Spawn an isolated subagent to handle a focused subtask in parallel. Can target either a direct-api provider or an available external ACP CLI (agy, codex, dsh).',
         kind: 'other',
-        mutating: false,
+        mutating: true,
         parameters: {
           type: 'object',
           properties: {
@@ -98,6 +121,18 @@ export function apply(ctx: Context, rawConfig?: Partial<SubagentOrchestratorConf
         },
       },
       async execute(execCtx) {
+        assertNotInSubagent(execCtx);
+        const requestedReadonly =
+          typeof execCtx.args.readonly === 'boolean' ? execCtx.args.readonly : undefined;
+        const effectiveReadonly = requestedReadonly ?? cfg.defaultReadonly;
+        const waitForCompletion = execCtx.args.wait === true;
+        const permissionPolicy = ctx.get('providers')?.getConfig().permissionPolicy ?? 'ask';
+        if (!effectiveReadonly && !execCtx.requestPermission && permissionPolicy !== 'allow-all') {
+          throw new Error(
+            '当前执行环境未提供交互式权限审批通道，无法以可写模式 (readonly: false) 派发需要人工审批的子代理；请保持 readonly: true，或在具备审批交互的会话中执行。',
+          );
+        }
+
         const run = ctx.subagents.spawn({
           role: execCtx.args.role ? String(execCtx.args.role) : undefined,
           task: String(execCtx.args.task || ''),
@@ -106,12 +141,150 @@ export function apply(ctx: Context, rawConfig?: Partial<SubagentOrchestratorConf
           cwd: execCtx.cwd,
           parentProviderId: execCtx.providerId,
           parentSessionId: execCtx.sessionId,
-          readonly: typeof execCtx.args.readonly === 'boolean' ? execCtx.args.readonly : undefined,
+          readonly: requestedReadonly,
           timeoutMs: typeof execCtx.args.timeoutMs === 'number' ? execCtx.args.timeoutMs : undefined,
         });
 
-        if (execCtx.args.wait === true) {
-          const [done] = await ctx.subagents.wait([run.id], run.durationMs ? undefined : cfg.defaultTimeoutMs);
+        // Only bridge child approvals to the parent chat turn while synchronously waiting (wait=true).
+        // Background runs (wait=false) use the SubagentsDrawer / /api/subagents/:id/permission flow
+        // so completed or closed parent turns never receive orphan approval prompts (R10 F-08).
+        let cleanupBridge: (() => void) | null = null;
+        if (waitForCompletion && run.approvalMode === 'interactive') {
+          if (!execCtx.requestPermission) {
+            try {
+              ctx.subagents.cancel(run.id);
+            } catch {
+              // ignore
+            }
+            throw new Error(
+              '当前执行环境未提供交互式权限审批通道，无法以 interactive 模式运行可写子代理。',
+            );
+          }
+
+          const forwardPermission = execCtx.requestPermission;
+          const handledRequestIds = new Set<string>();
+          const activePermAborts = new Map<string, AbortController>();
+          let cleanedUp = false;
+          let unsub: (() => void) | null = null;
+
+          cleanupBridge = () => {
+            if (cleanedUp) return;
+            cleanedUp = true;
+            unsub?.();
+            unsub = null;
+            execCtx.signal.removeEventListener('abort', onParentAbort);
+            for (const ac of activePermAborts.values()) ac.abort();
+            activePermAborts.clear();
+          };
+
+          const onParentAbort = () => {
+            cleanupBridge?.();
+          };
+
+          const handleRunRecord = (rec: SubagentRunRecord) => {
+            if (
+              rec.status === 'completed' ||
+              rec.status === 'failed' ||
+              rec.status === 'cancelled'
+            ) {
+              cleanupBridge?.();
+              return;
+            }
+            const perm = rec.pendingPermission;
+            for (const [reqId, ac] of activePermAborts) {
+              if (perm?.requestId !== reqId) {
+                ac.abort();
+                activePermAborts.delete(reqId);
+              }
+            }
+            if (!perm || handledRequestIds.has(perm.requestId)) return;
+            handledRequestIds.add(perm.requestId);
+            const permAbort = new AbortController();
+            activePermAborts.set(perm.requestId, permAbort);
+            void (async () => {
+              try {
+                const effectiveMutating =
+                  perm.mutating ||
+                  isPermissionRequestMutating(perm.kind, perm.rawInput, perm.toolName);
+                const rawLowerKind = String(perm.kind || '').trim().toLowerCase();
+                const forwardedKind =
+                  effectiveMutating &&
+                  (!rawLowerKind ||
+                    rawLowerKind === 'read' ||
+                    rawLowerKind === 'search' ||
+                    rawLowerKind === 'think')
+                    ? 'execute'
+                    : perm.kind || 'other';
+                const res = await forwardPermission({
+                  toolCallId: `${run.id}:${perm.requestId}`,
+                  toolName: perm.toolName,
+                  mutating: effectiveMutating,
+                  title: `[子代理 ${rec.role}] ${perm.title}`,
+                  kind: forwardedKind,
+                  rawInput: perm.rawInput,
+                  signal: permAbort.signal,
+                  options: perm.options.map((o) => ({
+                    optionId: o.optionId,
+                    name: o.name,
+                    kind: (() => {
+                      const cls = classifyPermissionOption(o);
+                      return cls === 'allow_once' ||
+                        cls === 'allow_always' ||
+                        cls === 'reject_once' ||
+                        cls === 'reject_always'
+                        ? cls
+                        : 'reject_once';
+                    })(),
+                  })),
+                });
+                if (permAbort.signal.aborted) return;
+                try {
+                  ctx.subagents.respondPermission(run.id, perm.requestId, res.outcome, res.optionId);
+                } catch {
+                  // Permission may already be resolved/cancelled (e.g. via Web UI or abort)
+                }
+              } catch {
+                if (permAbort.signal.aborted) return;
+                try {
+                  ctx.subagents.respondPermission(run.id, perm.requestId, 'cancel');
+                } catch {
+                  // ignore
+                }
+              } finally {
+                activePermAborts.delete(perm.requestId);
+              }
+            })();
+          };
+
+          execCtx.signal.addEventListener('abort', onParentAbort, { once: true });
+          unsub = ctx.subagents.subscribe(
+            (rec) => {
+              handleRunRecord(rec);
+            },
+            run.id,
+            { format: 'summary', skipSseFrame: true, onClose: () => cleanupBridge?.() },
+          );
+
+          const current = ctx.subagents.get(run.id);
+          if (current) {
+            handleRunRecord(current);
+          }
+        }
+
+        if (waitForCompletion) {
+          const waitTimeoutMs =
+            typeof execCtx.args.timeoutMs === 'number' && execCtx.args.timeoutMs > 0
+              ? execCtx.args.timeoutMs
+              : cfg.defaultTimeoutMs;
+          let done: SubagentRunRecord;
+          try {
+            [done] = await ctx.subagents.wait([run.id], waitTimeoutMs, {
+              signal: execCtx.signal,
+              cancelOnAbort: true,
+            });
+          } finally {
+            cleanupBridge?.();
+          }
           return JSON.stringify(
             {
               runId: done.id,
@@ -165,12 +338,24 @@ export function apply(ctx: Context, rawConfig?: Partial<SubagentOrchestratorConf
         },
       },
       async execute(execCtx) {
+        assertNotInSubagent(execCtx);
         const ids = Array.isArray(execCtx.args.runIds)
           ? execCtx.args.runIds.map(String).filter(Boolean)
           : [];
         if (!ids.length) throw new Error('runIds 不能为空');
-        const timeoutMs = typeof execCtx.args.timeoutMs === 'number' ? execCtx.args.timeoutMs : undefined;
-        const results = await ctx.subagents.wait(ids, timeoutMs);
+        for (const runId of ids) {
+          const rec = ctx.subagents.get(runId);
+          if (!rec || !isOwnedBySession(rec, execCtx)) {
+            throw new Error(`无权访问或不存在的子代理任务: ${runId}`);
+          }
+        }
+        const timeoutMs =
+          typeof execCtx.args.timeoutMs === 'number' && execCtx.args.timeoutMs > 0
+            ? execCtx.args.timeoutMs
+            : undefined;
+        const results = await ctx.subagents.wait(ids, timeoutMs, {
+          signal: execCtx.signal,
+        });
         return JSON.stringify(
           results.map((r) => ({
             runId: r.id,
@@ -205,16 +390,14 @@ export function apply(ctx: Context, rawConfig?: Partial<SubagentOrchestratorConf
         },
       },
       async execute(execCtx) {
-        const limit = typeof execCtx.args.limit === 'number' ? execCtx.args.limit : 20;
-        const runs = ctx.subagents.list(limit).map((r) => ({
-          runId: r.id,
-          role: r.role,
-          providerId: r.providerId,
-          status: r.status,
-          durationMs: r.durationMs,
-          outputPreview: r.output.slice(0, 240),
-          error: r.error,
-        }));
+        assertNotInSubagent(execCtx);
+        const rawLimit = typeof execCtx.args.limit === 'number' ? execCtx.args.limit : 20;
+        const safeLimit = Math.max(1, Math.min(200, Math.floor(rawLimit) || 20));
+        const runs = ctx.subagents.listOwnedPreviews(
+          execCtx.providerId,
+          execCtx.sessionId,
+          safeLimit,
+        );
         return JSON.stringify(
           {
             runs,
@@ -235,7 +418,7 @@ export function apply(ctx: Context, rawConfig?: Partial<SubagentOrchestratorConf
         name: 'cancel_subagent',
         description: 'Cancel a queued or running subagent task by runId.',
         kind: 'other',
-        mutating: false,
+        mutating: true,
         parameters: {
           type: 'object',
           properties: {
@@ -245,7 +428,13 @@ export function apply(ctx: Context, rawConfig?: Partial<SubagentOrchestratorConf
         },
       },
       async execute(execCtx) {
-        const cancelled = ctx.subagents.cancel(String(execCtx.args.runId || ''));
+        assertNotInSubagent(execCtx);
+        const runId = String(execCtx.args.runId || '').trim();
+        const rec = runId ? ctx.subagents.get(runId) : null;
+        if (!rec || !isOwnedBySession(rec, execCtx)) {
+          throw new Error(`无权访问或不存在的子代理任务: ${runId}`);
+        }
+        const cancelled = ctx.subagents.cancel(runId);
         return JSON.stringify({ runId: cancelled.id, status: cancelled.status });
       },
     },

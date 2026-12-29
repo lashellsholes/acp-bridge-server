@@ -1,5 +1,6 @@
 import { Context } from '@deepseek-ai/cordis';
 import { ProviderManager } from '../manager.js';
+import { SessionStateStore } from '../session-store.js';
 import * as auditLoggerPlugin from '../plugins/audit-logger.js';
 import * as codingToolsPlugin from '../plugins/coding-tools.js';
 import * as contextAssemblerPlugin from '../plugins/context-assembler.js';
@@ -31,6 +32,8 @@ export interface BridgeKernel {
 }
 
 export async function createBridgeKernel(opts?: {
+  configPath?: string;
+  sessionStatesPath?: string;
   pluginsDir?: string;
   pluginsConfigPath?: string;
   spillsDir?: string;
@@ -48,9 +51,17 @@ export async function createBridgeKernel(opts?: {
       new ContextService(subCtx, { spillsDir: opts?.spillsDir });
     },
   });
-  await ctx.plugin(SessionsService);
+  await ctx.plugin({
+    name: 'sessions-service',
+    apply(subCtx) {
+      new SessionsService(
+        subCtx,
+        opts?.sessionStatesPath ? new SessionStateStore(opts.sessionStatesPath) : undefined,
+      );
+    },
+  });
 
-  const manager = new ProviderManager(ctx);
+  const manager = new ProviderManager(ctx, { configPath: opts?.configPath });
   await ctx.plugin({
     name: 'providers-service',
     apply(subCtx) {
@@ -101,7 +112,6 @@ export async function createBridgeKernel(opts?: {
     plugins: ctx.plugins,
     async dispose() {
       await ctx.fiber.dispose();
-      await manager.stopAll();
     },
   };
 }

@@ -56,6 +56,37 @@ function flattenEffects(effects: EffectMetaItem[], depth = 0): Array<{ label: st
   return out;
 }
 
+function buildListTextDrafts(
+  fields: PluginConfigField[],
+  cfg: Record<string, unknown>,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const field of fields) {
+    if (field.type !== 'string-list') continue;
+    const val = cfg[field.key] ?? field.defaultValue;
+    out[field.key] = Array.isArray(val) ? val.join('\n') : String(val ?? '');
+  }
+  return out;
+}
+
+function mergeListDraftsIntoConfig(
+  fields: PluginConfigField[],
+  cfg: Record<string, unknown>,
+  drafts: Record<string, string>,
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = { ...cfg };
+  for (const field of fields) {
+    if (field.type !== 'string-list') continue;
+    if (Object.prototype.hasOwnProperty.call(drafts, field.key)) {
+      merged[field.key] = drafts[field.key]
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+  }
+  return merged;
+}
+
 export const PluginsTab: React.FC<Props> = ({ active }) => {
   const [pluginsDir, setPluginsDir] = useState('');
   const [plugins, setPlugins] = useState<PluginPublicRecord[]>([]);
@@ -68,6 +99,7 @@ export const PluginsTab: React.FC<Props> = ({ active }) => {
   // Expand config or effects per plugin
   const [editingId, setEditingId] = useState<string | null>(null);
   const [configDraft, setConfigDraft] = useState<Record<string, unknown>>({});
+  const [listTextDrafts, setListTextDrafts] = useState<Record<string, string>>({});
   const [rawJsonMode, setRawJsonMode] = useState(false);
   const [rawJsonText, setRawJsonText] = useState('{}');
   const [effectsOpenMap, setEffectsOpenMap] = useState<Record<string, boolean>>({});
@@ -170,9 +202,11 @@ export const PluginsTab: React.FC<Props> = ({ active }) => {
       setEditingId(null);
       return;
     }
+    const initialCfg = { ...(p.config || {}) };
     setEditingId(p.id);
-    setConfigDraft({ ...(p.config || {}) });
-    setRawJsonText(JSON.stringify(p.config || {}, null, 2));
+    setConfigDraft(initialCfg);
+    setListTextDrafts(buildListTextDrafts(p.configFields, initialCfg));
+    setRawJsonText(JSON.stringify(initialCfg, null, 2));
     setRawJsonMode(p.configFields.length === 0);
     setErrorMsg('');
   };
@@ -181,9 +215,11 @@ export const PluginsTab: React.FC<Props> = ({ active }) => {
     setErrorMsg('');
     setBusyMsg(`正在校验并热更新「${p.displayName}」配置...`);
     try {
-      let payload = configDraft;
+      let payload: Record<string, unknown>;
       if (rawJsonMode) {
         payload = JSON.parse(rawJsonText || '{}');
+      } else {
+        payload = mergeListDraftsIntoConfig(p.configFields, configDraft, listTextDrafts);
       }
       await api.updatePluginConfig(p.id, payload);
       await loadAll();
@@ -336,7 +372,11 @@ export const PluginsTab: React.FC<Props> = ({ active }) => {
     }
 
     if (field.type === 'string-list') {
-      const listText = Array.isArray(val) ? val.join('\n') : String(val ?? '');
+      const listText = Object.prototype.hasOwnProperty.call(listTextDrafts, field.key)
+        ? listTextDrafts[field.key]
+        : Array.isArray(val)
+          ? val.join('\n')
+          : String(val ?? '');
       return (
         <div key={field.key} className="field">
           <label>{field.label}</label>
@@ -345,11 +385,8 @@ export const PluginsTab: React.FC<Props> = ({ active }) => {
             rows={4}
             value={listText}
             onChange={(e) => {
-              const items = e.target.value
-                .split('\n')
-                .map((s) => s.trim())
-                .filter(Boolean);
-              setConfigDraft((prev) => ({ ...prev, [field.key]: items }));
+              const raw = e.target.value;
+              setListTextDrafts((prev) => ({ ...prev, [field.key]: raw }));
             }}
           />
           {field.description && (
@@ -714,10 +751,14 @@ export const PluginsTab: React.FC<Props> = ({ active }) => {
                         className="btn btn-sm"
                         onClick={() => {
                           if (!rawJsonMode) {
-                            setRawJsonText(JSON.stringify(configDraft, null, 2));
+                            const merged = mergeListDraftsIntoConfig(p.configFields, configDraft, listTextDrafts);
+                            setConfigDraft(merged);
+                            setRawJsonText(JSON.stringify(merged, null, 2));
                           } else {
                             try {
-                              setConfigDraft(JSON.parse(rawJsonText || '{}'));
+                              const parsed = JSON.parse(rawJsonText || '{}');
+                              setConfigDraft(parsed);
+                              setListTextDrafts(buildListTextDrafts(p.configFields, parsed));
                             } catch {
                               // keep previous draft if invalid JSON
                             }

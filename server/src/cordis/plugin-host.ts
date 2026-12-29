@@ -4,7 +4,13 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Context, Fiber, Inject, Plugin, Service } from '@deepseek-ai/cordis';
 import { z } from 'zod';
-import { PLUGINS_CONFIG_PATH, PLUGINS_DIR } from '../config.js';
+import {
+  PLUGINS_CONFIG_PATH,
+  PLUGINS_DIR,
+  isPathWithinRoot,
+  resolveRealPathWithMissingSuffix,
+} from '../config.js';
+import { badRequest, conflict, forbidden, notFound } from '../errors.js';
 import type {
   BridgePluginExport,
   BridgePluginMeta,
@@ -23,13 +29,38 @@ const PersistedPluginEntrySchema = z.object({
   config: z.record(z.string(), z.unknown()).default({}),
 });
 
-const PersistedPluginsFileSchema = z.object({
+export const PersistedPluginsFileSchema = z.object({
   version: z.literal(1).default(1),
   plugins: z.record(z.string(), PersistedPluginEntrySchema).default({}),
   localPlugins: z.array(PersistedLocalPluginSchema).default([]),
 });
 
-type PersistedPluginsFile = z.infer<typeof PersistedPluginsFileSchema>;
+export type PersistedPluginsFile = z.infer<typeof PersistedPluginsFileSchema>;
+
+export interface PersistedBuiltinPluginSetting {
+  enabled: boolean;
+  config: Record<string, unknown>;
+}
+
+export function loadPersistedBuiltinPluginSettings(
+  pluginsConfigPath = PLUGINS_CONFIG_PATH,
+): Record<string, PersistedBuiltinPluginSetting> {
+  try {
+    if (!pluginsConfigPath || !fs.existsSync(pluginsConfigPath)) {
+      return {};
+    }
+    const raw = fs.readFileSync(pluginsConfigPath, 'utf8');
+    const parsed = PersistedPluginsFileSchema.parse(JSON.parse(raw));
+    const out: Record<string, PersistedBuiltinPluginSetting> = {};
+    for (const [pluginId, entry] of Object.entries(parsed.plugins)) {
+      if (!pluginId.startsWith('builtin:')) continue;
+      out[pluginId] = { enabled: entry.enabled, config: entry.config };
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
 
 interface ManagedPluginEntry {
   id: string;
@@ -97,7 +128,7 @@ function normalizePluginExport(
 
   const hasApply = typeof target === 'function' || typeof target.apply === 'function';
   if (!hasApply) {
-    throw new Error('插件模块必须导出 apply(ctx, config) 函数，或默认导出函数/Service 插件');
+    throw badRequest('插件模块必须导出 apply(ctx, config) 函数，或默认导出函数/Service 插件');
   }
 
   const targetMeta: Record<string, any> = target;
@@ -152,6 +183,7 @@ function expandHome(rawPath: string): string {
 
 export class PluginHostService extends Service {
   private readonly entries = new Map<string, ManagedPluginEntry>();
+  private readonly pluginLocks = new Map<string, Promise<void>>();
   private persisted: PersistedPluginsFile;
   readonly pluginsDir: string;
   readonly configPath: string;
@@ -165,6 +197,25 @@ export class PluginHostService extends Service {
     this.configPath = opts?.configPath || PLUGINS_CONFIG_PATH;
     this.persisted = this.loadPersisted();
     this.ctx.effect(() => () => this.disposeAll(), 'plugins.disposeAll');
+  }
+
+  private async withPluginLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.pluginLocks.get(id) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chain = prev.then(() => next);
+    this.pluginLocks.set(id, chain);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.pluginLocks.get(id) === chain) {
+        this.pluginLocks.delete(id);
+      }
+    }
   }
 
   private loadPersisted(): PersistedPluginsFile {
@@ -230,10 +281,49 @@ export class PluginHostService extends Service {
 
   async bootAll(): Promise<void> {
     fs.mkdirSync(this.pluginsDir, { recursive: true, mode: 0o700 });
-    // Restore previously registered custom local paths
+    // Restore previously registered custom local paths without ever wiping config on policy block or missing disk file (F-05)
+    const allowExternal = process.env.ACP_ALLOW_EXTERNAL_PLUGINS === '1';
     for (const item of this.persisted.localPlugins) {
-      if (fs.existsSync(item.filePath)) {
-        await this.loadLocalPluginFile(item.filePath, item.id, false);
+      const saved = this.persisted.plugins[item.id];
+      const registerPlaceholder = (reason: string | null) => {
+        this.entries.set(item.id, {
+          id: item.id,
+          source: 'local',
+          filePath: item.filePath,
+          meta: {
+            id: item.id,
+            name: item.id,
+            displayName: path.basename(item.filePath) || item.id,
+            description: reason
+              ? '本地插件暂不可加载（已保留历史配置，满足路径安全策略后可重新启用）'
+              : '已禁用的本地插件（启用前不执行模块代码）',
+            version: '0.0.0',
+            category: 'custom',
+            defaultEnabled: false,
+            configFields: [],
+          },
+          plugin: null,
+          inject: [],
+          enabled: false,
+          config: saved?.config || {},
+          fiber: null,
+          lastError: reason,
+          updatedAt: new Date().toISOString(),
+        });
+      };
+
+      try {
+        const verifiedPath = this.assertAllowedPluginPath(item.filePath, allowExternal);
+        if (saved && saved.enabled === false) {
+          // Keep disabled persisted plugins lazy — do not import() until user explicitly enables
+          registerPlaceholder(null);
+        } else {
+          await this.loadLocalPluginFile(verifiedPath, item.id, false);
+        }
+      } catch (err) {
+        // Isolate broken/disallowed/missing persisted local plugin as disabled placeholder so savePersisted() never wipes it
+        const msg = err instanceof Error ? err.message : String(err);
+        registerPlaceholder(msg);
       }
     }
     // Discover files in PLUGINS_DIR
@@ -242,14 +332,48 @@ export class PluginHostService extends Service {
     // Mount all enabled entries
     for (const entry of this.entries.values()) {
       if (entry.enabled) {
-        await this.mountEntry(entry);
+        await this.withPluginLock(entry.id, () => this.mountEntry(entry));
       }
     }
     this.savePersisted();
   }
 
+  private getRealPluginsDir(): string {
+    return resolveRealPathWithMissingSuffix(this.pluginsDir);
+  }
+
+  private assertAllowedPluginPath(rawPath: string, allowExternal: boolean): string {
+    const expanded = expandHome(rawPath);
+    if (!fs.existsSync(expanded)) {
+      throw notFound(`插件文件不存在：${expanded}`);
+    }
+    const lst = fs.lstatSync(expanded);
+    const realFile = resolveRealPathWithMissingSuffix(expanded);
+    if (!fs.statSync(realFile).isFile()) {
+      throw notFound(`插件文件不存在：${expanded}`);
+    }
+    if (!realFile.endsWith('.mjs') && !realFile.endsWith('.js')) {
+      throw badRequest('本地插件仅支持 .mjs 或 .js ESM 模块文件');
+    }
+    if (!allowExternal) {
+      const realPluginsDir = this.getRealPluginsDir();
+      const realParent = fs.realpathSync(path.dirname(expanded));
+      if (
+        lst.isSymbolicLink() ||
+        !isPathWithinRoot(realParent, realPluginsDir) ||
+        !isPathWithinRoot(realFile, realPluginsDir)
+      ) {
+        throw forbidden(
+          `出于安全限制，本地插件必须位于受控插件目录 (${realPluginsDir}) 内（如需加载外部路径，请设置 ACP_ALLOW_EXTERNAL_PLUGINS=1）`,
+        );
+      }
+    }
+    return realFile;
+  }
+
   async scanLocalPluginsDir(mountNew = true): Promise<PluginPublicRecord[]> {
     fs.mkdirSync(this.pluginsDir, { recursive: true, mode: 0o700 });
+    const realPluginsDir = this.getRealPluginsDir();
     let dirEnts: fs.Dirent[] = [];
     try {
       dirEnts = fs.readdirSync(this.pluginsDir, { withFileTypes: true });
@@ -258,15 +382,53 @@ export class PluginHostService extends Service {
     }
 
     for (const ent of dirEnts) {
-      if (!ent.isFile()) continue;
+      if (!ent.isFile() || ent.isSymbolicLink()) continue;
       if (!ent.name.endsWith('.mjs') && !ent.name.endsWith('.js')) continue;
       if (ent.name.startsWith('.')) continue;
       const fullPath = path.join(this.pluginsDir, ent.name);
-      const alreadyByPath = Array.from(this.entries.values()).find((e) => e.filePath === fullPath);
-      if (alreadyByPath) continue;
-      const stem = ent.name.replace(/\.(mjs|js)$/, '');
-      const fallbackId = `local:${stem}`;
-      await this.loadLocalPluginFile(fullPath, fallbackId, mountNew);
+      try {
+        const realFull = this.assertAllowedPluginPath(fullPath, false);
+        if (!isPathWithinRoot(realFull, realPluginsDir)) continue;
+        const alreadyByPath = Array.from(this.entries.values()).find(
+          (e) => e.filePath === fullPath || e.filePath === realFull,
+        );
+        if (alreadyByPath) continue;
+        const stem = ent.name.replace(/\.(mjs|js)$/, '');
+        const fallbackId = `local:${stem}`;
+        const saved = this.persisted.plugins[fallbackId];
+        if (saved?.enabled === true) {
+          // Previously enabled by user in persisted config -> load cleanly
+          await this.loadLocalPluginFile(realFull, fallbackId, mountNew, {
+            defaultEnabledForNew: false,
+          });
+        } else {
+          // F-14: Newly discovered (or disabled) local plugins MUST NOT run ESM import() until explicitly enabled!
+          this.entries.set(fallbackId, {
+            id: fallbackId,
+            source: 'local',
+            filePath: realFull,
+            meta: {
+              id: fallbackId,
+              name: fallbackId,
+              displayName: ent.name,
+              description: '新发现的本地插件（默认禁用，启用前不会加载执行任何顶层代码）',
+              version: '0.0.0',
+              category: 'custom',
+              defaultEnabled: false,
+              configFields: [],
+            },
+            plugin: null,
+            inject: [],
+            enabled: false,
+            config: saved?.config || {},
+            fiber: null,
+            lastError: null,
+            updatedAt: new Date().toISOString(),
+          });
+        }
+      } catch {
+        // ignore invalid/escaped plugin files during scan
+      }
     }
 
     this.savePersisted();
@@ -277,17 +439,18 @@ export class PluginHostService extends Service {
     rawPath: string,
     fallbackId: string,
     autoMount: boolean,
+    opts?: { defaultEnabledForNew?: boolean; forceEnable?: boolean },
   ): Promise<ManagedPluginEntry> {
-    const filePath = expandHome(rawPath);
-    if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
-      throw new Error(`插件文件不存在：${filePath}`);
-    }
-    if (!filePath.endsWith('.mjs') && !filePath.endsWith('.js')) {
-      throw new Error('本地插件仅支持 .mjs 或 .js ESM 模块文件');
-    }
+    // F-18: Mandatory path & non-symlink boundary enforcement on EVERY load/enable/reload/install path!
+    const allowExternal = process.env.ACP_ALLOW_EXTERNAL_PLUGINS === '1';
+    const filePath = this.assertAllowedPluginPath(rawPath, allowExternal);
 
     const url = `${pathToFileURL(filePath).href}?v=${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    const existingByPath = Array.from(this.entries.values()).find((e) => e.filePath === filePath);
+    const existingByPath = Array.from(this.entries.values()).find(
+      (e) =>
+        e.source === 'local' &&
+        (e.filePath === filePath || e.filePath === rawPath || e.id === fallbackId),
+    );
 
     try {
       const mod = (await import(url)) as Record<string, any>;
@@ -295,19 +458,39 @@ export class PluginHostService extends Service {
       const pluginId = normalized.meta.id;
       const prev = this.entries.get(pluginId);
       if (prev && prev.source === 'builtin') {
-        throw new Error(`插件 ID "${pluginId}" 与内置插件冲突，请更换插件 ID`);
+        throw conflict(`插件 ID "${pluginId}" 与内置插件冲突，请更换插件 ID`);
       }
 
       const saved = this.persisted.plugins[pluginId];
       const defaultCfg = defaultConfigFromFields(normalized.meta.configFields);
       const mergedCfg = {
         ...defaultCfg,
-        ...(prev?.config || saved?.config || {}),
+        ...(prev?.config || existingByPath?.config || saved?.config || {}),
       };
-      const enabled = prev ? prev.enabled : saved ? saved.enabled : normalized.meta.defaultEnabled;
+      const enabled = opts?.forceEnable
+        ? true
+        : prev
+          ? prev.enabled
+          : existingByPath
+            ? existingByPath.enabled
+            : saved
+              ? saved.enabled
+              : opts?.defaultEnabledForNew !== undefined
+                ? opts.defaultEnabledForNew
+                : normalized.meta.defaultEnabled;
+
+      if (existingByPath && existingByPath.id !== pluginId) {
+        if (existingByPath.fiber) {
+          await this.unmountEntry(existingByPath);
+        }
+        this.entries.delete(existingByPath.id);
+      }
 
       if (prev?.fiber) {
         await this.unmountEntry(prev);
+      }
+      while (this.entries.get(pluginId)?.fiber) {
+        await this.unmountEntry(this.entries.get(pluginId)!);
       }
 
       const entry: ManagedPluginEntry = {
@@ -329,6 +512,9 @@ export class PluginHostService extends Service {
       }
       return entry;
     } catch (err) {
+      if (existingByPath?.fiber) {
+        await this.unmountEntry(existingByPath);
+      }
       const msg = err instanceof Error ? err.message : String(err);
       const errId = existingByPath?.id || fallbackId;
       const entry: ManagedPluginEntry = {
@@ -347,7 +533,7 @@ export class PluginHostService extends Service {
         },
         plugin: null,
         inject: [],
-        enabled: true,
+        enabled: false,
         config: existingByPath?.config || {},
         fiber: null,
         lastError: msg,
@@ -382,6 +568,17 @@ export class PluginHostService extends Service {
 
       const rootCtx = this.ctx[Context.root];
       const fiber = await rootCtx.plugin(entry.plugin as any, effectiveConfig);
+      if (!entry.enabled || this.entries.get(entry.id) !== entry) {
+        try {
+          await fiber.dispose();
+        } catch {
+          // ignore dispose error
+        }
+        entry.fiber = null;
+        entry.updatedAt = new Date().toISOString();
+        this.ctx.emit('plugins/updated', entry.id);
+        return;
+      }
       entry.fiber = fiber;
       entry.updatedAt = new Date().toISOString();
       this.ctx.emit('plugins/updated', entry.id);
@@ -408,89 +605,108 @@ export class PluginHostService extends Service {
   }
 
   async enablePlugin(id: string): Promise<PluginPublicRecord> {
-    const entry = this.entries.get(id);
-    if (!entry) throw new Error(`插件 "${id}" 不存在`);
-    entry.enabled = true;
-    if (entry.source === 'local' && entry.filePath && !entry.plugin) {
-      await this.loadLocalPluginFile(entry.filePath, entry.id, false);
-    }
-    const latest = this.entries.get(id)!;
-    latest.enabled = true;
-    await this.mountEntry(latest);
-    this.savePersisted();
-    return this.toPublicRecord(latest);
+    return await this.withPluginLock(id, async () => {
+      const entry = this.entries.get(id);
+      if (!entry) throw notFound(`插件 "${id}" 不存在`);
+      let latest = entry;
+      if (entry.source === 'local' && entry.filePath && !entry.plugin) {
+        latest = await this.loadLocalPluginFile(entry.filePath, entry.id, false);
+      }
+      if (!latest.plugin) {
+        latest.enabled = false;
+        this.savePersisted();
+        return this.toPublicRecord(latest);
+      }
+      latest.enabled = true;
+      await this.mountEntry(latest);
+      this.savePersisted();
+      return this.toPublicRecord(latest);
+    });
   }
 
   async disablePlugin(id: string): Promise<PluginPublicRecord> {
-    const entry = this.entries.get(id);
-    if (!entry) throw new Error(`插件 "${id}" 不存在`);
-    entry.enabled = false;
-    entry.lastError = null;
-    await this.unmountEntry(entry);
-    this.savePersisted();
-    return this.toPublicRecord(entry);
+    return await this.withPluginLock(id, async () => {
+      const entry = this.entries.get(id);
+      if (!entry) throw notFound(`插件 "${id}" 不存在`);
+      entry.enabled = false;
+      entry.lastError = null;
+      await this.unmountEntry(entry);
+      this.savePersisted();
+      return this.toPublicRecord(entry);
+    });
   }
 
   async updatePluginConfig(id: string, nextConfig: Record<string, unknown>): Promise<PluginPublicRecord> {
-    const entry = this.entries.get(id);
-    if (!entry) throw new Error(`插件 "${id}" 不存在`);
+    return await this.withPluginLock(id, async () => {
+      const entry = this.entries.get(id);
+      if (!entry) throw notFound(`插件 "${id}" 不存在`);
 
-    const cfgSchema = (entry.plugin as any)?.Config;
-    let validatedConfig = nextConfig;
-    if (cfgSchema && typeof cfgSchema['~standard']?.validate === 'function') {
-      const res = await cfgSchema['~standard'].validate(nextConfig);
-      if (res.issues && res.issues.length > 0) {
-        throw new Error(`配置校验失败：${res.issues.map((i: any) => i.message).join('; ')}`);
+      const cfgSchema = (entry.plugin as any)?.Config;
+      let validatedConfig = nextConfig;
+      if (cfgSchema && typeof cfgSchema['~standard']?.validate === 'function') {
+        const res = await cfgSchema['~standard'].validate(nextConfig);
+        if (res.issues && res.issues.length > 0) {
+          throw badRequest(`配置校验失败：${res.issues.map((i: any) => i.message).join('; ')}`);
+        }
+        validatedConfig = (res.value ?? nextConfig) as Record<string, unknown>;
       }
-      validatedConfig = (res.value ?? nextConfig) as Record<string, unknown>;
-    }
 
-    entry.config = validatedConfig;
-    entry.updatedAt = new Date().toISOString();
-    if (entry.enabled) {
-      await this.mountEntry(entry);
-    }
-    this.savePersisted();
-    return this.toPublicRecord(entry);
-  }
-
-  async reloadLocalPlugin(id: string): Promise<PluginPublicRecord> {
-    const entry = this.entries.get(id);
-    if (!entry) throw new Error(`插件 "${id}" 不存在`);
-    if (entry.source !== 'local' || !entry.filePath) {
-      // For built-in plugins, cleanly re-mount fiber
+      entry.config = validatedConfig;
+      entry.updatedAt = new Date().toISOString();
       if (entry.enabled) {
         await this.mountEntry(entry);
       }
+      this.savePersisted();
       return this.toPublicRecord(entry);
-    }
-    const reloaded = await this.loadLocalPluginFile(entry.filePath, entry.id, entry.enabled);
-    this.savePersisted();
-    return this.toPublicRecord(reloaded);
+    });
+  }
+
+  async reloadLocalPlugin(id: string): Promise<PluginPublicRecord> {
+    return await this.withPluginLock(id, async () => {
+      const entry = this.entries.get(id);
+      if (!entry) throw notFound(`插件 "${id}" 不存在`);
+      if (entry.source !== 'local' || !entry.filePath) {
+        // For built-in plugins, cleanly re-mount fiber
+        if (entry.enabled) {
+          await this.mountEntry(entry);
+        }
+        return this.toPublicRecord(entry);
+      }
+      const reloaded = await this.loadLocalPluginFile(entry.filePath, entry.id, entry.enabled);
+      this.savePersisted();
+      return this.toPublicRecord(reloaded);
+    });
   }
 
   async installLocalPlugin(filePath: string): Promise<PluginPublicRecord> {
-    const resolved = expandHome(filePath);
+    const allowExternal = process.env.ACP_ALLOW_EXTERNAL_PLUGINS === '1';
+    const resolved = this.assertAllowedPluginPath(filePath, allowExternal);
     const stem = path.basename(resolved).replace(/\.(mjs|js)$/, '');
-    const entry = await this.loadLocalPluginFile(resolved, `local:${stem}`, true);
-    this.savePersisted();
-    return this.toPublicRecord(entry);
+    const fallbackId = `local:${stem}`;
+    return this.withPluginLock(fallbackId, async () => {
+      const entry = await this.loadLocalPluginFile(resolved, fallbackId, true, {
+        defaultEnabledForNew: true,
+        forceEnable: true,
+      });
+      this.savePersisted();
+      return this.toPublicRecord(entry);
+    });
   }
 
   async createStarterPlugin(rawId: string, rawDisplayName?: string): Promise<PluginPublicRecord> {
     const cleanId = rawId.trim().toLowerCase();
     if (!/^[a-z0-9][a-z0-9_-]{1,48}$/.test(cleanId)) {
-      throw new Error('插件 ID 仅支持小写字母、数字、连字符和下划线（2~49 个字符）');
+      throw badRequest('插件 ID 仅支持小写字母、数字、连字符和下划线（2~49 个字符）');
     }
     const pluginId = `local:${cleanId}`;
     if (this.entries.has(pluginId)) {
-      throw new Error(`插件 "${pluginId}" 已存在`);
+      throw conflict(`插件 "${pluginId}" 已存在`);
     }
 
     fs.mkdirSync(this.pluginsDir, { recursive: true, mode: 0o700 });
     const filePath = path.join(this.pluginsDir, `${cleanId}.mjs`);
     if (fs.existsSync(filePath)) {
-      throw new Error(`文件已存在：${filePath}`);
+      throw conflict(`文件已存在：${filePath}`);
     }
 
     const label = (rawDisplayName || '').trim() || `自定义插件 (${cleanId})`;
@@ -549,31 +765,45 @@ export function apply(ctx, config = {}) {
 `;
 
     fs.writeFileSync(filePath, template, { mode: 0o644 });
-    const entry = await this.loadLocalPluginFile(filePath, pluginId, true);
+    const entry = await this.loadLocalPluginFile(filePath, pluginId, true, {
+      defaultEnabledForNew: true,
+      forceEnable: true,
+    });
     this.savePersisted();
     return this.toPublicRecord(entry);
   }
 
   async removeLocalPlugin(id: string, deleteFile = false): Promise<void> {
-    const entry = this.entries.get(id);
-    if (!entry) throw new Error(`插件 "${id}" 不存在`);
-    if (entry.source === 'builtin') {
-      throw new Error('内置插件不可删除，请使用「停用」按钮');
-    }
-    await this.unmountEntry(entry);
-    if (deleteFile && entry.filePath) {
-      // Only allow deleting files inside PLUGINS_DIR for safety
-      const realPluginsDir = fs.existsSync(this.pluginsDir)
-        ? fs.realpathSync(this.pluginsDir)
-        : path.resolve(this.pluginsDir);
-      const resolvedFile = path.resolve(entry.filePath);
-      if (resolvedFile.startsWith(realPluginsDir + path.sep) && fs.existsSync(resolvedFile)) {
-        fs.unlinkSync(resolvedFile);
+    await this.withPluginLock(id, async () => {
+      const entry = this.entries.get(id);
+      if (!entry) throw notFound(`插件 "${id}" 不存在`);
+      if (entry.source === 'builtin') {
+        throw forbidden('内置插件不可删除，请使用「停用」按钮');
       }
-    }
-    this.entries.delete(id);
-    this.savePersisted();
-    this.ctx.emit('plugins/updated', id);
+      await this.unmountEntry(entry);
+      if (deleteFile && entry.filePath) {
+        // Only allow deleting real non-symlink files whose real parent directory is inside PLUGINS_DIR
+        const realPluginsDir = this.getRealPluginsDir();
+        const candidate = path.resolve(entry.filePath);
+        if (fs.existsSync(candidate)) {
+          try {
+            const lst = fs.lstatSync(candidate);
+            const realParent = fs.realpathSync(path.dirname(candidate));
+            if (!lst.isSymbolicLink() && lst.isFile() && isPathWithinRoot(realParent, realPluginsDir)) {
+              const realFile = fs.realpathSync(candidate);
+              if (isPathWithinRoot(realFile, realPluginsDir) && realFile !== realPluginsDir) {
+                fs.unlinkSync(realFile);
+              }
+            }
+          } catch {
+            // refuse deletion if path resolution fails
+          }
+        }
+      }
+      this.entries.delete(id);
+      this.savePersisted();
+      this.ctx.emit('plugins/updated', id);
+    });
   }
 
   private toPublicRecord(entry: ManagedPluginEntry): PluginPublicRecord {
@@ -621,9 +851,11 @@ export function apply(ctx, config = {}) {
 
   async disposeAll(): Promise<void> {
     for (const entry of this.entries.values()) {
-      if (entry.fiber) {
-        await this.unmountEntry(entry);
-      }
+      await this.withPluginLock(entry.id, async () => {
+        if (entry.fiber) {
+          await this.unmountEntry(entry);
+        }
+      });
     }
   }
 }

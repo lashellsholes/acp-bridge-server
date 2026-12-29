@@ -9,6 +9,14 @@ import {
   SessionNotification,
   Stream,
 } from '@agentclientprotocol/sdk';
+import {
+  extractPermissionPathCandidates,
+  extractToolCallLocations,
+  extractToolCallName,
+  isPermissionRequestMutating,
+  selectPermissionOption,
+} from '../../server/src/permission-classify';
+import { delayWithAbort, iterSseEvents } from '../../server/src/sse';
 import { DiagEvent, PermissionPolicy } from './types';
 
 export interface HttpAcpClientCallbacks {
@@ -16,6 +24,7 @@ export interface HttpAcpClientCallbacks {
   onRequestPermission: (params: RequestPermissionRequest) => Promise<RequestPermissionResponse>;
   onDiag: (ev: DiagEvent) => void;
   onConnectionState: (state: 'connecting' | 'connected' | 'reconnecting' | 'disconnected', detail?: string) => void;
+  onBackendRestarted?: () => void;
 }
 
 /**
@@ -26,8 +35,11 @@ export class HttpAcpClient {
   public conn: ClientSideConnection | null = null;
   public initResult: InitializeResponse | null = null;
   private sseAbort: AbortController | null = null;
+  private lifecycleAbort: AbortController = new AbortController();
   private closed = false;
-  private lastEventId = '';
+  private lastEventId: string | null = null;
+  private hubInstanceId: string | null = null;
+  private readonly inFlightRequests = new Map<string, string | number>();
 
   constructor(
     public readonly providerId: string,
@@ -35,22 +47,80 @@ export class HttpAcpClient {
     private readonly callbacks: HttpAcpClientCallbacks,
   ) {}
 
+  private handleHubReady(
+    rawData: string,
+    controller: ReadableStreamDefaultController<AnyMessage>,
+  ): void {
+    let parsed: { instanceId?: unknown; lastSeq?: unknown } | null = null;
+    try {
+      parsed = JSON.parse(rawData);
+    } catch {
+      return;
+    }
+    const nextInstanceId =
+      parsed && typeof parsed.instanceId === 'string' && parsed.instanceId.trim()
+        ? parsed.instanceId.trim()
+        : null;
+    if (!nextInstanceId) return;
+
+    if (this.hubInstanceId === null) {
+      this.hubInstanceId = nextInstanceId;
+      return;
+    }
+
+    if (nextInstanceId !== this.hubInstanceId) {
+      this.hubInstanceId = nextInstanceId;
+      this.lastEventId = null;
+      const pendingIds = Array.from(this.inFlightRequests.values());
+      this.inFlightRequests.clear();
+      for (const id of pendingIds) {
+        try {
+          controller.enqueue({
+            jsonrpc: '2.0',
+            id,
+            error: {
+              code: -32603,
+              message: '服务端已重启或重置连接，请重试当前请求',
+            },
+          } as AnyMessage);
+        } catch {
+          // ignore closed stream
+        }
+      }
+      this.callbacks.onBackendRestarted?.();
+    }
+  }
+
   async connect(): Promise<InitializeResponse> {
     this.closed = false;
+    this.initResult = null;
+    this.lastEventId = null;
+    this.hubInstanceId = null;
+    this.inFlightRequests.clear();
+    this.lifecycleAbort = new AbortController();
     this.callbacks.onConnectionState('connecting');
 
     // Ensure provider is started on the bridge server
     const startRes = await fetch(`/api/providers/${encodeURIComponent(this.providerId)}/start`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${this.token}` },
+      signal: this.lifecycleAbort.signal,
     });
+    if (this.closed) {
+      throw new Error('连接已取消');
+    }
     if (!startRes.ok) {
       const txt = await startRes.text().catch(() => '');
       throw new Error(`启动服务失败 (HTTP ${startRes.status}): ${txt}`);
     }
+    if (this.closed) {
+      throw new Error('连接已取消');
+    }
 
+    let initialized = false;
     const sseReady = new Promise<void>((resolveReady, rejectReady) => {
       let resolved = false;
+      let readableController: ReadableStreamDefaultController<AnyMessage> | null = null;
       const markReady = () => {
         if (!resolved) {
           resolved = true;
@@ -60,6 +130,7 @@ export class HttpAcpClient {
 
       const readable = new ReadableStream<AnyMessage>({
         start: (controller) => {
+          readableController = controller;
           const pumpLoop = async () => {
             let attempt = 0;
             while (!this.closed) {
@@ -77,68 +148,76 @@ export class HttpAcpClient {
                   { headers, signal: abort.signal },
                 );
                 if (!res.ok || !res.body) {
+                  if (
+                    res.status === 401 ||
+                    res.status === 403 ||
+                    res.status === 404 ||
+                    res.status === 410
+                  ) {
+                    const errMsg = `SSE 连接失败 (HTTP ${res.status})`;
+                    this.teardown();
+                    this.callbacks.onConnectionState('disconnected', errMsg);
+                    if (!resolved) {
+                      resolved = true;
+                      rejectReady(new Error(errMsg));
+                    }
+                    break;
+                  }
                   throw new Error(`SSE 连接失败 (HTTP ${res.status})`);
                 }
                 attempt = 0;
-                this.callbacks.onConnectionState('connected');
+                if (initialized) {
+                  this.callbacks.onConnectionState('connected');
+                }
                 markReady();
 
-                const reader = res.body.getReader();
-                const decoder = new TextDecoder();
-                let buf = '';
-                let curEvent = 'message';
-                let curId = '';
-                let curData: string[] = [];
-
-                const flushEvent = () => {
-                  if (!curData.length) return;
-                  const payload = curData.join('\n');
-                  if (curId) this.lastEventId = curId;
-                  if (curEvent === 'acp') {
+                for await (const frame of iterSseEvents(res.body, abort.signal)) {
+                  if (this.closed) break;
+                  if (frame.event === 'ready') {
+                    this.handleHubReady(frame.data, controller);
+                    if (this.closed) break;
+                    continue;
+                  }
+                  if (frame.id) this.lastEventId = frame.id;
+                  if (frame.event === 'acp') {
                     try {
-                      controller.enqueue(JSON.parse(payload) as AnyMessage);
+                      const parsed = JSON.parse(frame.data) as AnyMessage;
+                      if (
+                        parsed &&
+                        typeof parsed === 'object' &&
+                        typeof (parsed as any).method !== 'string' &&
+                        (typeof (parsed as any).id === 'string' || typeof (parsed as any).id === 'number')
+                      ) {
+                        this.inFlightRequests.delete(String((parsed as any).id));
+                      }
+                      controller.enqueue(parsed);
                     } catch {
                       this.callbacks.onDiag({
                         stream: 'stderr',
-                        text: `[parse-error] ${payload.slice(0, 200)}`,
+                        text: `[parse-error] ${frame.data.slice(0, 200)}`,
                         ts: Date.now(),
                       });
                     }
-                  } else if (curEvent === 'diag') {
+                  } else if (frame.event === 'diag') {
                     try {
-                      this.callbacks.onDiag(JSON.parse(payload) as DiagEvent);
+                      this.callbacks.onDiag(JSON.parse(frame.data) as DiagEvent);
                     } catch {
-                      this.callbacks.onDiag({ stream: 'stderr', text: payload, ts: Date.now() });
-                    }
-                  }
-                  curEvent = 'message';
-                  curId = '';
-                  curData = [];
-                };
-
-                while (!this.closed) {
-                  const { value, done } = await reader.read();
-                  if (done) break;
-                  buf += decoder.decode(value, { stream: true });
-                  const lines = buf.split('\n');
-                  buf = lines.pop() ?? '';
-                  for (const rawLine of lines) {
-                    const line = rawLine.replace(/\r$/, '');
-                    if (line === '') {
-                      flushEvent();
-                    } else if (line.startsWith(':')) {
-                      continue;
-                    } else if (line.startsWith('event:')) {
-                      curEvent = line.slice(6).trim();
-                    } else if (line.startsWith('id:')) {
-                      curId = line.slice(3).trim();
-                    } else if (line.startsWith('data:')) {
-                      curData.push(line.slice(5).trimStart());
+                      this.callbacks.onDiag({ stream: 'stderr', text: frame.data, ts: Date.now() });
                     }
                   }
                 }
+
+                if (!this.closed) {
+                  throw new Error('SSE 连接已断开');
+                }
               } catch (err) {
-                if (this.closed) break;
+                if (this.closed) {
+                  if (!resolved) {
+                    resolved = true;
+                    rejectReady(new Error('连接已断开'));
+                  }
+                  break;
+                }
                 const msg = err instanceof Error ? err.message : String(err);
                 if (!resolved) {
                   resolved = true;
@@ -148,8 +227,12 @@ export class HttpAcpClient {
                 attempt += 1;
                 const delay = Math.min(8000, 1000 * Math.pow(1.5, Math.min(attempt, 6)));
                 this.callbacks.onConnectionState('reconnecting', `${msg} (${Math.round(delay / 1000)}s 后重试)`);
-                await new Promise((r) => setTimeout(r, delay));
+                await delayWithAbort(delay, this.lifecycleAbort.signal);
               }
+            }
+            if (!resolved) {
+              resolved = true;
+              rejectReady(new Error('连接已断开'));
             }
             try {
               controller.close();
@@ -161,6 +244,7 @@ export class HttpAcpClient {
         },
         cancel: () => {
           this.closed = true;
+          this.lifecycleAbort.abort();
           this.sseAbort?.abort();
         },
       });
@@ -168,17 +252,70 @@ export class HttpAcpClient {
       const writable = new WritableStream<AnyMessage>({
         write: async (message) => {
           if (this.closed) return;
-          const res = await fetch(`/api/providers/${encodeURIComponent(this.providerId)}/rpc`, {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${this.token}`,
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify(message),
-          });
+          const reqId =
+            message &&
+            typeof message === 'object' &&
+            typeof (message as any).method === 'string' &&
+            (typeof (message as any).id === 'string' || typeof (message as any).id === 'number')
+              ? ((message as any).id as string | number)
+              : null;
+          const reqKey = reqId !== null ? String(reqId) : null;
+          if (reqKey !== null && reqId !== null) {
+            this.inFlightRequests.set(reqKey, reqId);
+          }
+
+          const tryEnqueueSyntheticError = (errMsg: string): boolean => {
+            if (readableController && reqKey !== null && reqId !== null) {
+              this.inFlightRequests.delete(reqKey);
+              try {
+                readableController.enqueue({
+                  jsonrpc: '2.0',
+                  id: reqId,
+                  error: { code: -32603, message: errMsg },
+                } as AnyMessage);
+                return true;
+              } catch {
+                return false;
+              }
+            }
+            return false;
+          };
+
+          let res: Response;
+          try {
+            res = await fetch(`/api/providers/${encodeURIComponent(this.providerId)}/rpc`, {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${this.token}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify(message),
+            });
+          } catch (err) {
+            const netMsg = `RPC 网络错误: ${err instanceof Error ? err.message : String(err)}`;
+            this.callbacks.onDiag({ stream: 'stderr', text: netMsg, ts: Date.now() });
+            tryEnqueueSyntheticError(netMsg);
+            return;
+          }
+
           if (!res.ok) {
             const txt = await res.text().catch(() => '');
-            throw new Error(`RPC 投递失败 (HTTP ${res.status}): ${txt}`);
+            let detail = txt;
+            try {
+              const parsed = JSON.parse(txt);
+              if (typeof parsed?.error === 'string' && parsed.error) detail = parsed.error;
+            } catch {
+              // keep raw text
+            }
+            const errMsg = `RPC 投递失败 (HTTP ${res.status}): ${detail || res.statusText}`;
+            if (res.status === 401 || res.status === 403) {
+              this.teardown();
+              this.callbacks.onConnectionState('disconnected', errMsg);
+              throw new Error(errMsg);
+            }
+            this.callbacks.onDiag({ stream: 'stderr', text: errMsg, ts: Date.now() });
+            tryEnqueueSyntheticError(errMsg);
+            return;
           }
         },
       });
@@ -197,23 +334,48 @@ export class HttpAcpClient {
       );
     });
 
-    await sseReady;
+    try {
+      await sseReady;
+      if (this.closed || !this.conn) {
+        throw new Error('连接已断开');
+      }
 
-    this.initResult = await this.conn!.initialize({
-      protocolVersion: PROTOCOL_VERSION,
-      clientCapabilities: {},
-      clientInfo: { name: 'acp-bridge-server-web', version: '0.1.0' },
-    });
+      this.initResult = await this.conn.initialize({
+        protocolVersion: PROTOCOL_VERSION,
+        clientCapabilities: {},
+        clientInfo: { name: 'acp-bridge-server-web', version: '0.1.0' },
+      });
+      if (this.closed) {
+        throw new Error('连接已断开');
+      }
+      initialized = true;
+      this.callbacks.onConnectionState('connected');
 
-    // If agent advertises no-op auth or requires explicit authenticate, skip unless needed
-    return this.initResult;
+      // If agent advertises no-op auth or requires explicit authenticate, skip unless needed
+      return this.initResult;
+    } catch (err) {
+      if (this.closed) {
+        this.teardown();
+      } else {
+        this.disconnect();
+      }
+      throw err;
+    }
   }
 
-  disconnect(): void {
+  private teardown(): void {
     this.closed = true;
+    this.hubInstanceId = null;
+    this.inFlightRequests.clear();
+    this.lifecycleAbort.abort();
     this.sseAbort?.abort();
     this.sseAbort = null;
     this.conn = null;
+    this.initResult = null;
+  }
+
+  disconnect(): void {
+    this.teardown();
     this.callbacks.onConnectionState('disconnected');
   }
 }
@@ -223,19 +385,27 @@ export function tryAutoApprovePermission(
   policy: PermissionPolicy,
 ): RequestPermissionResponse | null {
   if (policy === 'ask') return null;
-  const allowOpt =
-    params.options.find((o) => o.kind === 'allow_once') ||
-    params.options.find((o) => o.kind === 'allow_always') ||
-    params.options.find((o) => o.optionId.toLowerCase().includes('allow'));
-  if (!allowOpt) return null;
 
   if (policy === 'allow-all') {
-    return { outcome: { outcome: 'selected', optionId: allowOpt.optionId } };
+    const optionId = selectPermissionOption(params.options, 'allow', {
+      allowAlwaysFallback: true,
+    });
+    return optionId ? { outcome: { outcome: 'selected', optionId } } : null;
   }
   if (policy === 'allow-readonly') {
-    const kind = params.toolCall?.kind;
-    if (kind === 'read' || kind === 'search' || kind === 'fetch' || kind === 'think') {
-      return { outcome: { outcome: 'selected', optionId: allowOpt.optionId } };
+    const allowOnceId = selectPermissionOption(params.options, 'allow', {
+      allowAlwaysFallback: false,
+    });
+    if (!allowOnceId) return null;
+    const kind = String(params.toolCall?.kind || '').trim().toLowerCase();
+    const toolName = extractToolCallName(params.toolCall);
+    const locations = extractToolCallLocations(params.toolCall);
+    if (
+      !isPermissionRequestMutating(kind, params.toolCall?.rawInput, toolName) &&
+      (kind === 'think' ||
+        extractPermissionPathCandidates(params.toolCall?.rawInput, locations).length > 0)
+    ) {
+      return { outcome: { outcome: 'selected', optionId: allowOnceId } };
     }
   }
   return null;

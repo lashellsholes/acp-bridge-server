@@ -1,5 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis';
 import { z } from 'zod';
+import { resolveToolTargetPath } from '../config.js';
 import type { BridgePluginMeta, LlmMessage, PluginConfigField } from '../cordis/types.js';
 
 export const id = 'builtin:tool-output-pruner';
@@ -77,63 +78,136 @@ export function apply(ctx: Context, rawConfig?: Partial<ToolOutputPrunerConfig>)
   // 1. Live tool output spill when a single execution is oversized
   ctx.on('tools/post-execute', async (execCtx, result, next) => {
     const out = result.output || '';
-    const lineCount = out.split('\n').length;
+    const lines = out.split('\n');
+    const lineCount = lines.length;
     if (result.ok && (out.length > cfg.maxInlineChars || lineCount > cfg.maxInlineLines)) {
-      const spilled = ctx.context.spillToolOutput(
-        execCtx.providerId,
-        execCtx.sessionId,
-        execCtx.toolCallId,
-        execCtx.toolName,
-        out,
-      );
-      const head = out.slice(0, cfg.headChars);
-      const tail = out.slice(-cfg.tailChars);
-      const omitted = Math.max(0, out.length - head.length - tail.length);
-      const compactOutput = [
-        head,
-        '',
-        `... [输出过长已自动裁剪并完整落盘：共 ${spilled.totalLines} 行 / ${spilled.totalChars} 字符，省略中间 ${omitted} 字符]`,
-        `[完整输出文件路径：${spilled.filePath} — 如需查看指定行，可调用 read_file 读取]`,
-        '',
-        tail,
-      ].join('\n');
+      let existingSpillPath: string | null = null;
+      if (execCtx.toolName === 'read_file') {
+        const rawPath = typeof execCtx.args?.path === 'string' ? execCtx.args.path : '';
+        if (rawPath.trim()) {
+          try {
+            const resolvedTarget = resolveToolTargetPath(execCtx.cwd, rawPath);
+            if (ctx.context.isSessionSpillFile(execCtx.sessionId, resolvedTarget)) {
+              existingSpillPath = resolvedTarget;
+            }
+          } catch {
+            // ignore unresolvable path; fall through to normal spill
+          }
+        }
+      }
 
-      result.output = compactOutput;
-      result.meta = {
-        ...(result.meta || {}),
-        spilled: true,
-        spillPath: spilled.filePath,
-        originalChars: spilled.totalChars,
-        originalLines: spilled.totalLines,
+      const spilled = existingSpillPath
+        ? { filePath: existingSpillPath, totalChars: out.length, totalLines: lineCount }
+        : await ctx.context.spillToolOutput(
+            execCtx.providerId,
+            execCtx.sessionId,
+            execCtx.toolCallId,
+            execCtx.toolName,
+            out,
+            lineCount,
+          );
+
+      const effectiveHeadChars = Math.min(cfg.headChars, Math.max(80, Math.floor(out.length * 0.55)));
+      const effectiveTailChars = Math.min(cfg.tailChars, Math.max(40, Math.floor(out.length * 0.25)));
+
+      let head: string;
+      let tail: string;
+      if (lineCount > cfg.maxInlineLines) {
+        const headLineBudget = Math.max(
+          1,
+          Math.min(Math.floor(cfg.maxInlineLines * 0.55), Math.floor(lineCount * 0.5)),
+        );
+        const tailLineBudget = Math.max(
+          1,
+          Math.min(Math.floor(cfg.maxInlineLines * 0.25), lineCount - headLineBudget - 1),
+        );
+        const headLinesText = lines.slice(0, headLineBudget).join('\n');
+        const tailLinesText = tailLineBudget > 0 ? lines.slice(lineCount - tailLineBudget).join('\n') : '';
+        head =
+          headLinesText.length > effectiveHeadChars
+            ? headLinesText.slice(0, effectiveHeadChars)
+            : headLinesText;
+        tail =
+          tailLinesText.length > effectiveTailChars
+            ? tailLinesText.slice(-effectiveTailChars)
+            : tailLinesText;
+      } else {
+        head = out.slice(0, effectiveHeadChars);
+        const remaining = Math.max(0, out.length - head.length - 1);
+        const tailBudget = Math.min(effectiveTailChars, remaining);
+        tail = tailBudget > 0 ? out.slice(out.length - tailBudget) : '';
+      }
+
+      const buildCompact = (h: string, t: string) => {
+        const omittedChars = Math.max(0, out.length - h.length - t.length);
+        const noticeLines = existingSpillPath
+          ? [
+              `... [目标文件本身已是会话落盘输出，不再重复落盘：本次读取共 ${spilled.totalLines} 行 / ${spilled.totalChars} 字符，省略中间 ${omittedChars} 字符]`,
+              `[已有落盘文件路径：${spilled.filePath} — 请缩小 read_file 的 start_line / end_line 范围分段读取]`,
+            ]
+          : [
+              `... [输出过长已自动裁剪并完整落盘：共 ${spilled.totalLines} 行 / ${spilled.totalChars} 字符，省略中间 ${omittedChars} 字符]`,
+              `[完整输出文件路径：${spilled.filePath} — 如需查看指定行，可调用 read_file 读取]`,
+            ];
+        const text = [h, '', ...noticeLines, '', t].join('\n');
+        return { text, omittedChars };
       };
+
+      let { text: compactOutput, omittedChars } = buildCompact(head, tail);
+
+      // Guarantee compactOutput is strictly shorter than out with omittedChars > 0
+      if (compactOutput.length >= out.length || omittedChars <= 0) {
+        const noticeOnly = buildCompact('', '').text;
+        const avail = Math.max(0, out.length - noticeOnly.length - 16);
+        const nextHeadLen = Math.floor(avail * 0.65);
+        const nextTailLen = Math.min(Math.floor(avail * 0.35), Math.max(0, out.length - nextHeadLen - 1));
+        head = nextHeadLen > 0 ? head.slice(0, nextHeadLen) : '';
+        tail = nextTailLen > 0 ? tail.slice(-nextTailLen) : '';
+        ({ text: compactOutput, omittedChars } = buildCompact(head, tail));
+      }
+
+      if (omittedChars > 0 && compactOutput.length < out.length) {
+        result.output = compactOutput;
+        result.meta = {
+          ...(result.meta || {}),
+          spilled: !existingSpillPath,
+          spillPath: spilled.filePath,
+          originalChars: spilled.totalChars,
+          originalLines: spilled.totalLines,
+        };
+      }
     }
     return await next();
   });
 
   // 2. Historical tool result pruning during context/assemble (pure projection, preserves recent working set)
-  ctx.on('context/assemble', async (req, next) => {
-    const res = await next();
-    if (!cfg.pruneHistoricalToolResults) return res;
+  ctx.context.registerContextTransform(
+    'prune',
+    10,
+    (_req, cur) => {
+      if (!cfg.pruneHistoricalToolResults) return cur;
 
-    const toolIndices: number[] = [];
-    for (let i = 0; i < res.messages.length; i++) {
-      if (res.messages[i].role === 'tool') toolIndices.push(i);
-    }
-    if (toolIndices.length <= cfg.keepRecentToolResults) return res;
+      const toolIndices: number[] = [];
+      for (let i = 0; i < cur.messages.length; i++) {
+        if (cur.messages[i].role === 'tool') toolIndices.push(i);
+      }
+      if (toolIndices.length <= cfg.keepRecentToolResults) return cur;
 
-    const cutoffSet = new Set(toolIndices.slice(0, toolIndices.length - cfg.keepRecentToolResults));
-    const projected: LlmMessage[] = res.messages.map((m, idx) => {
-      if (!cutoffSet.has(idx) || m.content.length <= cfg.historicalMaxChars) return m;
-      const headSnippet = m.content.slice(0, 180).replace(/\s+/g, ' ').trim();
+      const cutoffSet = new Set(toolIndices.slice(0, toolIndices.length - cfg.keepRecentToolResults));
+      const projected: LlmMessage[] = cur.messages.map((m, idx) => {
+        if (!cutoffSet.has(idx) || m.content.length <= cfg.historicalMaxChars) return m;
+        const headSnippet = m.content.slice(0, 180).replace(/\s+/g, ' ').trim();
+        return {
+          ...m,
+          content: `[已折叠早期工具结果（原始 ${m.content.length} 字符，已保留最新 ${cfg.keepRecentToolResults} 条工具记录）] 预览：${headSnippet}...`,
+        };
+      });
+
       return {
-        ...m,
-        content: `[已折叠早期工具结果（原始 ${m.content.length} 字符，已保留最新 ${cfg.keepRecentToolResults} 条工具记录）] 预览：${headSnippet}...`,
+        ...cur,
+        messages: projected,
       };
-    });
-
-    return {
-      ...res,
-      messages: projected,
-    };
-  });
+    },
+    ctx,
+  );
 }

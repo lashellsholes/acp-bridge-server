@@ -16,13 +16,15 @@ import {
   AGENT_DISPLAY_NAMES,
   AcpBridgeClient,
   AcpBridgeHttpError,
-  type BridgeApprovalMode,
-  type BridgePendingPermission,
-  type BridgePermissionMode,
   type BridgeProviderCapabilities,
   type BridgeSubagentRunRecord,
 } from './client.js';
-import type { BridgePermissionPolicy } from './subagent.js';
+import {
+  createBridgePermissionHandler,
+  resolveHostExecutionPolicy,
+  resolveSessionCwd,
+  type BridgePermissionPolicy,
+} from './policy.js';
 
 export interface AcpBridgeLlmOptions {
   readonly providerPrefix: string;
@@ -37,6 +39,49 @@ export interface AcpBridgeLlmOptions {
 
 const DEFAULT_CONTEXT_WINDOW = 200_000;
 const LOCAL_CAP_CACHE_TTL_MS = 30_000;
+
+// Internal DSH context/reminder injections sent with role: 'user'.
+// Keep legitimate task/conversation user-role sources (user, schedule, goal, im,
+// agent-message, subagent-settled, user-question-reply, retry, compact-checkpoint, etc.).
+const IGNORED_INTERNAL_USER_SOURCE_KINDS = new Set([
+  'runtime-context',
+  'working-directory',
+  'model-selection',
+  'todo-reminder',
+  'user-approval',
+  'tool-registry',
+  'plan-mode',
+  'skill-invocation',
+  'action-cards',
+  'ptc-mode',
+  'timeline-priority',
+  'latest-reminder',
+  'repeat-tool-reminder',
+  'time-context',
+  'tmux-context',
+  'plugin-reference',
+  'cua-held-inputs',
+  'cua-inputs-released',
+  'cordis-host-runner',
+]);
+
+const IGNORED_INTERNAL_USER_SOURCE_FORMS = new Set([
+  'snapshot',
+  'catalog',
+  'instructions',
+]);
+
+function isIgnoredInternalContextMessage(msg: RequestMessage): boolean {
+  if (msg.role !== 'user' || !msg.source) return false;
+  const { kind, form } = msg.source;
+  if (typeof kind === 'string' && IGNORED_INTERNAL_USER_SOURCE_KINDS.has(kind)) {
+    return true;
+  }
+  if (typeof form === 'string' && IGNORED_INTERNAL_USER_SOURCE_FORMS.has(form)) {
+    return true;
+  }
+  return false;
+}
 
 export const DEFAULT_REASONING_EFFORTS: readonly LlmReasoningEffortInfo[] = [
   { id: 'off', name: 'off', description: '关闭深度思考，优先快速响应' },
@@ -74,7 +119,7 @@ export function buildBridgeChatPrompt(options: GenerateOptions): string {
 
   for (const msg of options.messages) {
     if (msg.role !== 'user' && msg.role !== 'assistant') continue;
-    if (msg.role === 'user' && msg.source?.kind && msg.source.kind !== 'user') {
+    if (isIgnoredInternalContextMessage(msg)) {
       continue;
     }
     const text = extractBlocksText(msg.content);
@@ -113,30 +158,6 @@ export function buildBridgeChatPrompt(options: GenerateOptions): string {
     latest.role === 'user' ? `Current user request:\n${latest.text}` : latest.text,
   );
   return sections.join('\n\n').trim();
-}
-
-function formatPermissionDetail(cliId: string, perm: BridgePendingPermission, isReadonlyMode: boolean): {
-  reason: string;
-  displayReason: { en: string; zh: string };
-} {
-  let rawPreview = '';
-  if (perm.rawInput !== undefined && perm.rawInput !== null) {
-    try {
-      const serialized =
-        typeof perm.rawInput === 'string' ? perm.rawInput : JSON.stringify(perm.rawInput);
-      rawPreview = serialized.length > 400 ? `${serialized.slice(0, 400)}...` : serialized;
-    } catch {
-      rawPreview = '';
-    }
-  }
-  const detail = rawPreview ? `${perm.title} — ${rawPreview}` : perm.title;
-  const en = isReadonlyMode
-    ? `[Read-only session] Local ACP agent "${cliId}" requested "${perm.kind}": ${detail}`
-    : `Local ACP agent "${cliId}" requested "${perm.kind}": ${detail}`;
-  const zh = isReadonlyMode
-    ? `【当前会话为只读模式】本地代理「${cliId}」请求执行「${perm.kind}」操作：${detail}`
-    : `本地代理「${cliId}」请求执行「${perm.kind}」操作：${detail}`;
-  return { reason: en, displayReason: { en, zh } };
 }
 
 function mapBridgeErrorToLlmError(err: unknown): LlmError {
@@ -371,95 +392,24 @@ export class AcpBridgeLlmAdapter extends LlmAdapter {
     };
   }
 
-  private resolveSessionContext(options: GenerateOptions): {
-    agent?: { session: unknown };
-    cwd: string;
-    permissionMode: BridgePermissionMode;
-    approvalMode: BridgeApprovalMode;
-    readonly: boolean;
-  } {
-    const agentsService = this.ctx.get('agents');
-    const agent = options.sessionId ? agentsService?.get(options.sessionId) : undefined;
-    const session = agent?.session ?? (options.sessionId ? this.ctx.get('sessions')?.get?.(options.sessionId) : undefined);
-
-    // Resolve active session cwd
-    let cwd = process.cwd();
-    const wdService = this.ctx.get('workingDirectory');
-    if (wdService && session) {
-      try {
-        const projected = wdService.get(session);
-        if (typeof projected === 'string' && projected.trim()) cwd = projected.trim();
-      } catch {
-        // ignore
-      }
-    } else if (wdService?.defaultDirectory?.trim()) {
-      cwd = wdService.defaultDirectory.trim();
-    }
-
-    // Auxiliary model calls (e.g. session title) always stay strictly read-only without prompting
-    if (options.purpose) {
-      return {
-        agent,
-        cwd,
-        permissionMode: 'read-only',
-        approvalMode: 'readonly-reject',
-        readonly: true,
-      };
-    }
-
-    const sandboxService = this.ctx.get('sandboxPolicy');
-    const approvalService = this.ctx.get('approval');
-
-    let sandboxMode: BridgePermissionMode =
-      this.opts.permission === 'reject' ? 'read-only' : 'workspace-write';
-    if (sandboxService) {
-      try {
-        sandboxMode = sandboxService.resolve(session ? { session } : undefined).mode;
-      } catch {
-        sandboxMode = sandboxService.defaultMode ?? sandboxMode;
-      }
-    }
-
-    let approvalPolicy: 'ask' | 'never' = 'ask';
-    if (approvalService) {
-      try {
-        approvalPolicy =
-          (session ? approvalService.overrideOf(session) : undefined) ??
-          approvalService.config?.policy ??
-          'ask';
-      } catch {
-        approvalPolicy = 'ask';
-      }
-    }
-
-    if (sandboxMode === 'danger-full-access') {
-      return {
-        agent,
-        cwd,
-        permissionMode: 'danger-full-access',
-        approvalMode: 'auto-allow',
-        readonly: false,
-      };
-    }
-
-    const canPromptInteractively = Boolean(approvalPolicy === 'ask' && agent && approvalService);
-    if (sandboxMode === 'read-only') {
-      return {
-        agent,
-        cwd,
-        permissionMode: 'read-only',
-        approvalMode: canPromptInteractively ? 'interactive' : 'readonly-reject',
-        readonly: true,
-      };
-    }
-
-    // workspace-write
+  private resolveSessionContext(options: GenerateOptions) {
+    const policy = resolveHostExecutionPolicy(this.ctx, {
+      sessionId: options.sessionId,
+      pluginPermission: this.opts.permission,
+      purpose: options.purpose,
+      supportsInteractive: true,
+    });
+    const cwd = resolveSessionCwd(this.ctx, {
+      sessionId: options.sessionId,
+      agent: policy.agent,
+      session: policy.session,
+    });
     return {
-      agent,
+      agent: policy.agent,
       cwd,
-      permissionMode: 'workspace-write',
-      approvalMode: canPromptInteractively ? 'interactive' : 'auto-allow',
-      readonly: false,
+      permissionMode: policy.permissionMode,
+      approvalMode: policy.approvalMode,
+      readonly: policy.readonly,
     };
   }
 
@@ -500,83 +450,98 @@ export class AcpBridgeLlmAdapter extends LlmAdapter {
 
     const remoteRunId = spawned.id;
     const queue = new AsyncChunkQueue<StreamChunk>();
-    const approvalService = this.ctx.get('approval');
-    const handledPermissionIds = new Set<string>();
+    const localAbort = new AbortController();
+    let settled = false;
+    let cancelled = false;
+
+    const cancelOnce = (): void => {
+      if (cancelled) return;
+      cancelled = true;
+      if (!localAbort.signal.aborted) {
+        localAbort.abort();
+      }
+      void this.opts.client.cancelSubagent(remoteRunId);
+    };
 
     let nextBlockIndex = 0;
-    let reasoningIndex: number | null = null;
-    let reasoningClosed = false;
+    let emittedAnyBlock = false;
+    let activeReasoningIndex: number | null = null;
+    let activeReasoningText = '';
     let reasoningLen = 0;
-    let reasoningFull = '';
     let seenToolCount = 0;
 
-    let textIndex: number | null = null;
-    let textClosed = false;
+    let activeTextIndex: number | null = null;
+    let activeTextText = '';
     let textLen = 0;
-    let textFull = '';
+
+    const closeReasoningBlock = (): void => {
+      if (activeReasoningIndex !== null) {
+        queue.push({
+          type: 'block-end',
+          index: activeReasoningIndex,
+          block: { type: 'reasoning', text: activeReasoningText },
+        });
+        activeReasoningIndex = null;
+        activeReasoningText = '';
+      }
+    };
+
+    const closeTextBlock = (): void => {
+      if (activeTextIndex !== null) {
+        queue.push({
+          type: 'block-end',
+          index: activeTextIndex,
+          block: { type: 'text', text: activeTextText },
+        });
+        activeTextIndex = null;
+        activeTextText = '';
+      }
+    };
 
     const pushReasoning = (delta: string): void => {
       if (!delta) return;
-      if (reasoningIndex === null) {
-        reasoningIndex = nextBlockIndex++;
-        queue.push({ type: 'block-start', index: reasoningIndex, blockType: 'reasoning' });
+      closeTextBlock();
+      if (activeReasoningIndex === null) {
+        activeReasoningIndex = nextBlockIndex++;
+        emittedAnyBlock = true;
+        queue.push({ type: 'block-start', index: activeReasoningIndex, blockType: 'reasoning' });
       }
-      reasoningFull += delta;
-      queue.push({ type: 'reasoning-delta', index: reasoningIndex, text: delta });
+      activeReasoningText += delta;
+      queue.push({ type: 'reasoning-delta', index: activeReasoningIndex, text: delta });
     };
 
-    const handlePendingPermission = (perm: BridgePendingPermission | null | undefined): void => {
-      if (!perm || handledPermissionIds.has(perm.requestId)) return;
-      handledPermissionIds.add(perm.requestId);
-
-      void (async () => {
-        if (!agent || !approvalService) {
-          await this.opts.client.respondPermission(
-            remoteRunId,
-            perm.requestId,
-            permissionMode === 'read-only' ? 'reject' : 'allow',
-          );
-          return;
-        }
-        const { reason, displayReason } = formatPermissionDetail(
-          cliId,
-          perm,
-          permissionMode === 'read-only',
-        );
-        try {
-          const outcome = await approvalService.request({
-            agent,
-            toolName: `${cliId}:${perm.title}`,
-            reason,
-            displayReason,
-            signal: options.signal,
-          });
-          if (outcome === 'allowed-once') {
-            await this.opts.client.respondPermission(remoteRunId, perm.requestId, 'allow');
-          } else if (outcome === 'cancelled') {
-            await this.opts.client.respondPermission(remoteRunId, perm.requestId, 'cancel');
-          } else {
-            await this.opts.client.respondPermission(remoteRunId, perm.requestId, 'reject');
-          }
-        } catch (err) {
-          this.ctx.logger.warn(
-            `dsh-plugin-acp-bridge: interactive approval request failed (${perm.requestId}): ${err instanceof Error ? err.message : String(err)}`,
-          );
-          await this.opts.client.respondPermission(remoteRunId, perm.requestId, 'reject');
-        }
-      })();
+    const pushText = (delta: string): void => {
+      if (!delta) return;
+      closeReasoningBlock();
+      if (activeTextIndex === null) {
+        activeTextIndex = nextBlockIndex++;
+        emittedAnyBlock = true;
+        queue.push({ type: 'block-start', index: activeTextIndex, blockType: 'text' });
+      }
+      activeTextText += delta;
+      queue.push({ type: 'text-delta', index: activeTextIndex, text: delta });
     };
+
+    const handlePendingPermission = createBridgePermissionHandler({
+      ctx: this.ctx,
+      client: this.opts.client,
+      cliId,
+      remoteRunId,
+      agent,
+      permissionMode,
+      signal: localAbort.signal,
+    });
 
     const emitDeltas = (record: BridgeSubagentRunRecord): void => {
-      handlePendingPermission(record.pendingPermission);
+      handlePendingPermission(record);
 
       if (record.thought.length > reasoningLen) {
         const delta = record.thought.slice(reasoningLen);
         reasoningLen = record.thought.length;
-        if (!reasoningClosed) pushReasoning(delta);
+        pushReasoning(delta);
       }
 
-      if (record.toolCalls.length > seenToolCount && !reasoningClosed) {
+      if (record.toolCalls.length > seenToolCount) {
         for (let i = seenToolCount; i < record.toolCalls.length; i++) {
           const tc = record.toolCalls[i];
           if (tc?.name) {
@@ -587,58 +552,33 @@ export class AcpBridgeLlmAdapter extends LlmAdapter {
       }
 
       if (record.output.length > textLen) {
-        if (reasoningIndex !== null && !reasoningClosed) {
-          reasoningClosed = true;
-          queue.push({
-            type: 'block-end',
-            index: reasoningIndex,
-            block: { type: 'reasoning', text: reasoningFull },
-          });
-        }
         const delta = record.output.slice(textLen);
         textLen = record.output.length;
-        textFull = record.output;
-        if (textIndex === null) {
-          textIndex = nextBlockIndex++;
-          queue.push({ type: 'block-start', index: textIndex, blockType: 'text' });
-        }
-        queue.push({ type: 'text-delta', index: textIndex, text: delta });
+        pushText(delta);
       }
     };
 
     const closeOpenBlocks = (): void => {
-      if (reasoningIndex !== null && !reasoningClosed) {
-        reasoningClosed = true;
-        queue.push({
-          type: 'block-end',
-          index: reasoningIndex,
-          block: { type: 'reasoning', text: reasoningFull },
-        });
-      }
-      if (textIndex !== null && !textClosed) {
-        textClosed = true;
-        queue.push({
-          type: 'block-end',
-          index: textIndex,
-          block: { type: 'text', text: textFull },
-        });
-      }
+      closeReasoningBlock();
+      closeTextBlock();
     };
 
-    const onAbort = (): void => {
-      void this.opts.client.cancelSubagent(remoteRunId);
-    };
-    options.signal?.addEventListener('abort', onAbort, { once: true });
+    options.signal?.addEventListener('abort', cancelOnce, { once: true });
+    if (options.signal?.aborted) {
+      cancelOnce();
+    }
 
     const pumpPromise = (async () => {
       try {
         emitDeltas(spawned);
         const finalRecord = await this.opts.client.waitSubagent(remoteRunId, {
-          signal: options.signal,
+          signal: localAbort.signal,
           timeoutMs: this.opts.timeoutMs,
           onUpdate: emitDeltas,
         });
+        settled = true;
         emitDeltas(finalRecord);
+        await handlePendingPermission.dispose();
         closeOpenBlocks();
 
         if (finalRecord.usage) {
@@ -658,7 +598,7 @@ export class AcpBridgeLlmAdapter extends LlmAdapter {
         }
 
         if (finalRecord.status === 'completed') {
-          if (textIndex === null && reasoningIndex === null) {
+          if (!emittedAnyBlock) {
             queue.push({
               type: 'finish',
               reason: {
@@ -672,7 +612,7 @@ export class AcpBridgeLlmAdapter extends LlmAdapter {
           } else {
             queue.push({ type: 'finish', reason: { kind: 'stop' } });
           }
-        } else if (finalRecord.status === 'cancelled' || options.signal?.aborted) {
+        } else if (finalRecord.status === 'cancelled' || localAbort.signal.aborted) {
           queue.push({
             type: 'finish',
             reason: {
@@ -697,8 +637,13 @@ export class AcpBridgeLlmAdapter extends LlmAdapter {
         }
         queue.close();
       } catch (err) {
+        await handlePendingPermission.dispose();
         closeOpenBlocks();
-        if (options.signal?.aborted || (err instanceof AcpBridgeHttpError && err.category === 'aborted')) {
+        if (
+          options.signal?.aborted ||
+          localAbort.signal.aborted ||
+          (err instanceof AcpBridgeHttpError && err.category === 'aborted')
+        ) {
           queue.push({
             type: 'finish',
             reason: {
@@ -711,7 +656,8 @@ export class AcpBridgeLlmAdapter extends LlmAdapter {
         }
         queue.fail(mapBridgeErrorToLlmError(err));
       } finally {
-        options.signal?.removeEventListener('abort', onAbort);
+        options.signal?.removeEventListener('abort', cancelOnce);
+        await handlePendingPermission.dispose();
       }
     })();
 
@@ -721,10 +667,12 @@ export class AcpBridgeLlmAdapter extends LlmAdapter {
       }
       await pumpPromise;
     } finally {
-      options.signal?.removeEventListener('abort', onAbort);
-      if (options.signal?.aborted) {
-        void this.opts.client.cancelSubagent(remoteRunId);
+      options.signal?.removeEventListener('abort', cancelOnce);
+      if (!settled) {
+        cancelOnce();
       }
+      await handlePendingPermission.dispose();
+      await pumpPromise.catch(() => {});
     }
   }
 }

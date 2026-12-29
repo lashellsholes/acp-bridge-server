@@ -5,16 +5,16 @@
 1. **ACP Bridge 模式（`kind: "stdio"`）**：通过 `stdio` 驱动远程 VPS 上**已经登录好的外部 ACP CLI 服务**（**Antigravity CLI (`agy acp`) / Gemini CLI / Devin / Codex / Cursor / DSH / OpenCode / Claude Code / 自定义 CLI**），直接继承 VPS 登录态与环境变量。
 2. **内置 ACP Server 模式（`kind: "direct-api"`）**：内置标准 ACP v1 Server（基于官方 `@agentclientprotocol/sdk` `AgentSideConnection`），**直接调用你配置好的大模型 API 地址**（OpenAI 兼容 / Anthropic / Gemini），支持纯对话与内置 Coding Tool Loop（文件读写/搜索/Shell + 标准 ACP `session/request_permission` 权限审批），并可一键作为独立 `stdio` ACP Server 供 Zed / JetBrains 直连。
 
-VPS 上仅运行一个单进程 Node.js 服务（监听 `127.0.0.1:8787`），同时托管前端静态页、Provider/设置持久化与纯 HTTP ACP 通道；本机建一条 SSH 端口映射后，Chrome 直接开 Tab 访问 **`http://127.0.0.1:8787`** 即可。
+VPS 上仅运行一个单进程 Node.js 服务（监听 `127.0.0.1:12345`），同时托管前端静态页、Provider/设置持久化与纯 HTTP ACP 通道；本机建一条 SSH 端口映射后，Chrome 直接开 Tab 访问 **`http://127.0.0.1:12345`** 即可。
 
 > 详细架构与协议设计见 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)。
 
 ## 统一双模架构
 
 ```text
-Chrome Tab: http://127.0.0.1:8787  (零插件 · 同源纯 HTTP: POST /rpc + GET /events SSE)
-        ▼  本机 SSH 隧道: ssh -N -L 127.0.0.1:8787:127.0.0.1:8787 user@vps
-VPS 127.0.0.1:8787 (server/: 静态 UI + Provider/Settings CRUD + 统一 ACP 调度层)
+Chrome Tab: http://127.0.0.1:12345  (零插件 · 同源纯 HTTP: POST /rpc + GET /events SSE)
+        ▼  本机 SSH 隧道: ssh -N -L 127.0.0.1:12345:127.0.0.1:12345 user@vps
+VPS 127.0.0.1:12345 (server/: 静态 UI + Provider/Settings CRUD + 统一 ACP 调度层)
         ├── [Mode A: stdio Bridge]  → agy acp | gemini --acp | devin acp | codex-acp | agent acp | dsh --profile acp | opencode acp | claude-agent-acp
         └── [Mode B: Built-in ACP Server] → 直连配置好的 API 地址 (OpenAI-Compatible / Anthropic / Gemini)
                                             ├── 纯对话模式 (chat-only)
@@ -25,14 +25,14 @@ VPS 127.0.0.1:8787 (server/: 静态 UI + Provider/Settings CRUD + 统一 ACP 调
 
 ### 1. 在 VPS 上安装并构建
 
-需要 Node.js >= 20 与 pnpm：
+需要 Node.js >= 20.11 与 pnpm：
 
 ```bash
 pnpm install
 pnpm build
 ```
 
-### 2. 启动服务（默认监听 `127.0.0.1:8787`）
+### 2. 启动服务（默认监听 `127.0.0.1:12345`）
 
 ```bash
 ./service.sh start
@@ -44,12 +44,12 @@ pnpm build
 
 首次启动会自动在 `~/.config/acp-bridge-server/` 下生成：
 - `config.json`（含 Antigravity `agy` / Gemini / Devin / Codex / Cursor / DSH / OpenCode / Claude Code 及直连 API 默认配置）
-- `token`（600 权限的随机 Bearer Token，启动日志也会打印）
+- `token`（600 权限的随机 Bearer Token；启动日志仅打印脱敏前缀 `acp_xxxx***`，完整令牌请通过 `cat ~/.config/acp-bridge-server/token` 读取）
 
 也可通过环境变量自定义监听地址或端口：
 
 ```bash
-HOST=127.0.0.1 PORT=8787 ./service.sh start
+HOST=127.0.0.1 PORT=12345 ./service.sh start
 ```
 
 ### 3. 本机建立 SSH 端口映射并打开浏览器
@@ -58,10 +58,10 @@ HOST=127.0.0.1 PORT=8787 ./service.sh start
 
 ```bash
 ssh -N -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes \
-  -L 127.0.0.1:8787:127.0.0.1:8787 user@your-vps
+  -L 127.0.0.1:12345:127.0.0.1:12345 user@your-vps
 ```
 
-然后直接用 Chrome 打开 **`http://127.0.0.1:8787`**，粘贴启动日志里的 Token 即可进入。
+然后直接用 Chrome 打开 **`http://127.0.0.1:12345`**，在 VPS 上执行 `cat ~/.config/acp-bridge-server/token` 复制完整 Token 粘贴即可进入（启动日志仅展示脱敏前缀 `acp_xxxx***`）。
 
 ### 4. 在 Web UI 中管理 Provider
 
@@ -77,13 +77,13 @@ ssh -N -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ExitOnForwardFailur
 
 ```bash
 # 模式 1（默认）：启动纯 HTTP+SSE 桥接与 Web UI 服务
-node server/dist/cli.js --host 127.0.0.1 --port 8787
+node server/dist/cli.js --host 127.0.0.1 --port 12345
 
 # 模式 2：将某个直连 API Provider 作为独立标准 stdio ACP Server 运行（适合 Zed Remote SSH）
 node server/dist/cli.js --acp-server --provider <provider-id>
 
-# 模式 3：本机 stdio <-> HTTP+SSE 代理，连接已映射的 127.0.0.1:8787 服务
-node server/dist/cli.js --stdio-proxy --url http://127.0.0.1:8787 --provider <provider-id> --token <token>
+# 模式 3：本机 stdio <-> HTTP+SSE 代理，连接已映射的 127.0.0.1:12345 服务
+node server/dist/cli.js --stdio-proxy --url http://127.0.0.1:12345 --provider <provider-id> --token <token>
 ```
 
 在 Zed 的 `~/.config/zed/settings.json` 中添加自定义 Agent 示例：
@@ -112,7 +112,7 @@ node server/dist/cli.js --stdio-proxy --url http://127.0.0.1:8787 --provider <pr
 1. **插件底座与观测/安全（阶段 1）**
    - `builtin:coding-tools`：为直连服务端注册可逆的工作区文件读写、搜索、Shell 工具集。
    - `builtin:audit-logger`：跨所有代理记录 RPC、审批与工具调用耗时（支持实时查看与 JSONL 落盘）。
-   - `builtin:permission-guard`：拦截高危 Shell 命令与敏感路径写入。
+   - `builtin:permission-guard`：对结构化文件工具与 ACP 权限请求执行确定性路径/白名单拦截，并对 `run_shell` 提供轻量异步防误操作护栏（Shell 主安全边界依赖 `mutating = true` 审批门控、`sanitizeChildEnv` 与 OS/容器隔离，而非完整 Bash 沙箱）。
    - `builtin:prompt-prefix`：跨代理（`agy`/`codex`/`dsh`/直连）统一注入全局指令前缀。
    - 支持本地插件目录 `~/.config/acp-bridge-server/plugins/*.mjs` 热扫描、一键生成示例模板与热重载。
 2. **上下文控制套件（阶段 2）**
@@ -124,7 +124,7 @@ node server/dist/cli.js --stdio-proxy --url http://127.0.0.1:8787 --provider <pr
 
 ## DeepSeek Harness (`dsh`) 插件接入
 
-仓库内置官方规范的 `dsh` 组合包插件 [dsh-plugin/](./dsh-plugin/README.md)（`dsh-plugin-acp-bridge`）。在 `dsh` 中安装后，即可通过本机或 SSH 映射的 `acp-bridge-server` 直接调用本机已登录的 **Codex / Antigravity (`agy`) / Claude Code (`claude`) / Devin / Cursor**（以及其它已配置代理）：
+仓库内置官方规范的 `dsh` 组合包插件 [dsh-plugin/](./dsh-plugin/README.md)（`dsh-plugin-acp-bridge`）。在 `dsh` 中安装后，即可通过本机或 SSH 映射的 `acp-bridge-server` 直接调用本机已登录的 **Codex / Antigravity (`agy`) / Gemini CLI (`gemini`) / Claude Code (`claude`) / Devin / Cursor**（以及其它已配置代理）：
 
 ```bash
 # 1. 构建全部子包并启动 acp-bridge-server
@@ -136,7 +136,7 @@ dsh plugin --profile web add /path/to/acp-bridge-server/dsh-plugin
 ```
 
 安装后默认注册：
-- 5 个原生 `dsh` 异步子代理工具：`acp_codex`、`acp_agy`、`acp_claude`、`acp_devin`、`acp_cursor`（对应 `ctx.subagents` 提供方 `acp-bridge-*`）
+- 6 个原生 `dsh` 异步子代理工具：`acp_codex`、`acp_agy`、`acp_gemini`、`acp_claude`、`acp_devin`、`acp_cursor`（对应 `ctx.subagents` 提供方 `acp-bridge-*`）
 - 2 个通用桥接工具：`acp_bridge_list_agents`（状态与 ACP 握手探测）与 `acp_bridge_delegate`（按需指定 `provider`/`readonly`/`model`/`cwd`）
 
 ## 仓库结构

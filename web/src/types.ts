@@ -38,6 +38,7 @@ export interface DirectApiProvider {
   toolsMode: 'chat-only' | 'coding-agent';
   temperature?: number;
   maxTokens?: number;
+  contextWindow?: number;
   defaultCwd: string;
   enabled: boolean;
   notes?: string;
@@ -272,6 +273,19 @@ export interface HandoffBuildResult {
 }
 
 export type SubagentRunStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+export type SubagentPermissionMode = 'read-only' | 'workspace-write' | 'danger-full-access';
+export type SubagentApprovalMode = 'auto-allow' | 'readonly-reject' | 'interactive';
+
+export interface SubagentPendingPermission {
+  requestId: string;
+  toolCallId: string;
+  title: string;
+  kind: string;
+  mutating: boolean;
+  rawInput?: unknown;
+  options: Array<{ optionId: string; name: string; kind?: string }>;
+  requestedAt: string;
+}
 
 export interface SubagentRunRecord {
   id: string;
@@ -284,10 +298,18 @@ export interface SubagentRunRecord {
   parentProviderId?: string;
   parentSessionId?: string;
   readonly: boolean;
+  permissionMode?: SubagentPermissionMode;
+  approvalMode?: SubagentApprovalMode;
+  pendingPermission?: SubagentPendingPermission | null;
   status: SubagentRunStatus;
+  broadcastSeq?: number;
   output: string;
   thought: string;
   toolCalls: Array<{ name: string; status: string }>;
+  outputLength?: number;
+  thoughtLength?: number;
+  toolCallCount?: number;
+  summaryOnly?: boolean;
   usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number };
   error?: string | null;
   createdAt: string;

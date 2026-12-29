@@ -25,12 +25,15 @@ export interface AcpRpcContext {
 export interface AcpPermissionRequestContext {
   providerId: string;
   sessionId: string;
+  cwd?: string;
+  allowedCwds?: string[];
   toolCallId: string;
   toolName?: string;
   title?: string;
   kind?: string;
   mutating?: boolean;
   rawInput?: unknown;
+  locations?: Array<{ path: string; line?: number }>;
   options: Array<{ optionId: string; name: string; kind?: string }>;
 }
 
@@ -45,16 +48,19 @@ export interface LlmToolCall {
   id: string;
   name: string;
   arguments: string;
+  thoughtSignature?: string;
 }
 
 export interface LlmMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string;
+  reasoning_content?: string;
   tool_call_id?: string;
   tool_calls?: Array<{
     id: string;
     type: 'function';
     function: { name: string; arguments: string };
+    thoughtSignature?: string;
   }>;
 }
 
@@ -112,6 +118,7 @@ export interface ContextAssembleRequest {
   tools: LlmToolDefinition[];
   contextWindow: number;
   step: number;
+  signal?: AbortSignal;
 }
 
 export interface ContextAssembleResult {
@@ -198,6 +205,7 @@ export type SubagentApprovalMode = 'auto-allow' | 'readonly-reject' | 'interacti
 export interface PendingPermissionInfo {
   requestId: string;
   toolCallId: string;
+  toolName?: string;
   title: string;
   kind: string;
   mutating: boolean;
@@ -221,9 +229,14 @@ export interface SubagentRunRecord {
   approvalMode?: SubagentApprovalMode;
   pendingPermission?: PendingPermissionInfo | null;
   status: SubagentRunStatus;
+  broadcastSeq?: number;
   output: string;
   thought: string;
   toolCalls: Array<{ name: string; status: string }>;
+  outputLength?: number;
+  thoughtLength?: number;
+  toolCallCount?: number;
+  summaryOnly?: boolean;
   usage?: LlmUsage;
   error?: string | null;
   createdAt: string;
@@ -267,6 +280,16 @@ export interface ToolExecutionContext {
   args: Record<string, unknown>;
   signal: AbortSignal;
   meta: Record<string, unknown>;
+  requestPermission?: (req: {
+    toolCallId: string;
+    toolName?: string;
+    mutating?: boolean;
+    title: string;
+    kind: string;
+    rawInput?: unknown;
+    options?: Array<{ optionId: string; name: string; kind?: string }>;
+    signal?: AbortSignal;
+  }) => Promise<{ outcome: 'allow' | 'reject' | 'cancel'; optionId?: string }>;
 }
 
 export interface ToolExecutionResult {

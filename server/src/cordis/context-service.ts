@@ -1,9 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { Context, Service } from '@deepseek-ai/cordis';
-import { SPILLS_DIR } from '../config.js';
+import { SPILLS_DIR, isPathWithinRoot, resolveRealPathWithMissingSuffix } from '../config.js';
+import { conflict, notFound } from '../errors.js';
 import type { DirectApiProvider } from '../types.js';
 import type {
+  ContextAssembleRequest,
+  ContextAssembleResult,
   CompactSessionResult,
   HandoffBuildRequest,
   HandoffBuildResult,
@@ -22,6 +25,7 @@ export interface DirectSessionContextHandle {
   getCwd(): string;
   getMessages(): LlmMessage[];
   replaceMessages(nextMessages: LlmMessage[]): void;
+  isBusy?(): boolean;
   notifyCompaction?(summary: string, stats: { beforeTokens: number; afterTokens: number; size: number }): Promise<void>;
 }
 
@@ -30,7 +34,15 @@ export type SessionCompactorFn = (params: {
   focus?: string;
   trigger: 'auto' | 'manual';
   keepRecentMessages?: number;
+  signal?: AbortSignal;
 }) => Promise<CompactSessionResult>;
+
+export type ContextPipelineStage = 'assemble' | 'prune' | 'compact';
+
+export type ContextTransformFn = (
+  req: ContextAssembleRequest,
+  cur: ContextAssembleResult,
+) => Promise<ContextAssembleResult> | ContextAssembleResult;
 
 interface PassiveSessionTracker {
   providerId: string;
@@ -87,7 +99,107 @@ export function estimateMessagesTokens(
 }
 
 function sanitizeSegment(raw: string): string {
-  return raw.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 64) || 'default';
+  const clean = raw.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '').slice(0, 64);
+  return clean || 'default';
+}
+
+/**
+ * Find a safe split index for compaction such that `messages[splitIdx].role === 'user'`.
+ * Never splits between `assistant(tool_calls)` and its `role: 'tool'` results, and never
+ * creates adjacent `assistant` messages after `[user(summary), assistant(ack)]`.
+ * Returns -1 if no safe user turn boundary exists.
+ */
+export function findSafeCompactSplitIndex(
+  messages: readonly LlmMessage[],
+  keepCount: number,
+): number {
+  const len = messages.length;
+  if (len < 2) return -1;
+  const safeKeep = Math.max(1, Math.min(keepCount, len - 1));
+  const desired = len - safeKeep;
+
+  // Search backward first so we retain at least `safeKeep` recent messages intact
+  for (let i = desired; i >= 1; i--) {
+    if (messages[i].role === 'user') return i;
+  }
+  // Fallback: search forward for the earliest user turn boundary
+  for (let i = desired + 1; i < len; i++) {
+    if (messages[i].role === 'user') return i;
+  }
+  return -1;
+}
+
+/**
+ * Find a safe `assistant` boundary inside the active trailing turn (after the last `role === 'user'` message).
+ * Searches `[Math.max(lastUserIdx + 1, 2), messages.length - 2]` starting from the target retention window
+ * (backward then forward), strictly after a completed `tool` result or plain `assistant` message so
+ * `assistant(tool_calls)` and its `role: 'tool'` results are NEVER split apart.
+ */
+export function findSafeTrailingToolSplitIndex(
+  messages: readonly LlmMessage[],
+  keepCount: number,
+): { splitIdx: number; lastUserIdx: number } | null {
+  const len = messages.length;
+  if (len < 4) return null;
+
+  let lastUserIdx = -1;
+  for (let i = len - 1; i >= 0; i--) {
+    if (messages[i]?.role === 'user') {
+      lastUserIdx = i;
+      break;
+    }
+  }
+  if (lastUserIdx < 0) return null;
+
+  const minIdx = Math.max(lastUserIdx + 1, 2);
+  const maxIdx = len - 2;
+  if (minIdx > maxIdx) return null;
+
+  const safeKeep = Math.max(1, Math.min(keepCount, len - 2));
+  const desired = Math.min(maxIdx, Math.max(minIdx, len - safeKeep));
+
+  const isSafeSplit = (k: number): boolean => {
+    if (k < minIdx || k > maxIdx) return false;
+    if (messages[k]?.role !== 'assistant') return false;
+    const prev = messages[k - 1];
+    if (!prev) return false;
+    if (prev.role === 'assistant' && Boolean(prev.tool_calls?.length)) return false;
+    return prev.role === 'tool' || prev.role === 'assistant';
+  };
+
+  for (let k = desired; k >= minIdx; k--) {
+    if (isSafeSplit(k)) return { splitIdx: k, lastUserIdx };
+  }
+  for (let k = desired + 1; k <= maxIdx; k++) {
+    if (isSafeSplit(k)) return { splitIdx: k, lastUserIdx };
+  }
+  return null;
+}
+
+/**
+ * Find a safe split index for single-turn multi-step tool loops (where `messages[0].role === 'user'`
+ * and no second `role === 'user'` turn boundary exists).
+ */
+export function findSafeSingleTurnToolSplitIndex(
+  messages: readonly LlmMessage[],
+  keepCount: number,
+): number {
+  if (messages[0]?.role !== 'user') return -1;
+  const hit = findSafeTrailingToolSplitIndex(messages, keepCount);
+  return hit && hit.lastUserIdx === 0 ? hit.splitIdx : -1;
+}
+
+const ORIGINAL_TASK_HEADER = '[原始任务]\n';
+const COMPACT_SUMMARY_MARKER = '\n\n[上下文压缩摘要';
+
+function extractOriginalTask(content: string): string {
+  const trimmed = (content || '').trim();
+  if (trimmed.startsWith(ORIGINAL_TASK_HEADER)) {
+    const afterHeader = trimmed.slice(ORIGINAL_TASK_HEADER.length);
+    const markerIdx = afterHeader.indexOf(COMPACT_SUMMARY_MARKER);
+    return (markerIdx >= 0 ? afterHeader.slice(0, markerIdx) : afterHeader).trim();
+  }
+  return trimmed;
 }
 
 export function buildExtractiveSummary(messages: readonly LlmMessage[], focus?: string): string {
@@ -97,7 +209,12 @@ export function buildExtractiveSummary(messages: readonly LlmMessage[], focus?: 
 
   for (const m of messages) {
     if (m.role === 'user' && m.content.trim()) {
-      userPoints.push(m.content.replace(/\s+/g, ' ').trim().slice(0, 180));
+      const cleanUser = m.content.trim().startsWith(ORIGINAL_TASK_HEADER)
+        ? extractOriginalTask(m.content)
+        : m.content;
+      if (cleanUser.trim()) {
+        userPoints.push(cleanUser.replace(/\s+/g, ' ').trim().slice(0, 180));
+      }
     } else if (m.role === 'assistant') {
       if (m.tool_calls?.length) {
         for (const tc of m.tool_calls) toolsUsed.add(tc.function.name);
@@ -130,17 +247,45 @@ export function buildExtractiveSummary(messages: readonly LlmMessage[], focus?: 
   return lines.join('\n');
 }
 
+const SPILL_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const SPILL_MAX_FILES = 200;
+const SPILL_MAX_TOTAL_BYTES = 50 * 1024 * 1024;
+const MAX_STREAMING_ASSISTANT_BUF = 12_000;
+const MAX_PENDING_PROMPT_REQS = 200;
+const SPILL_CLEANUP_INTERVAL_MS = 60_000;
+const SPILL_CLEANUP_EVERY_N = 20;
+
 export class ContextService extends Service {
   private readonly sections = new Map<string, PromptSectionDefinition>();
+  private readonly transforms = new Map<
+    ContextPipelineStage,
+    Array<{ id: number; priority: number; fn: ContextTransformFn }>
+  >([
+    ['assemble', []],
+    ['prune', []],
+    ['compact', []],
+  ]);
+  private transformSeq = 0;
   private readonly directHandles = new Map<string, DirectSessionContextHandle>();
   private readonly trackers = new Map<string, PassiveSessionTracker>();
+  private readonly pendingPromptReqIds = new Map<string, string>();
+  private readonly compactingSessions = new Set<string>();
   private compactorFn: SessionCompactorFn | null = null;
+  private lastSpillCleanupAt = 0;
+  private spillsSinceCleanup = 0;
+  private cleanupRunning = false;
   readonly spillsDir: string;
 
   constructor(ctx: Context, opts?: { spillsDir?: string }) {
     super(ctx, 'context');
     this.spillsDir = opts?.spillsDir || SPILLS_DIR;
+    this.lastSpillCleanupAt = Date.now();
+    void this.cleanupSpillsAsync();
     this.installPassiveObservers();
+    this.ctx.on('context/assemble', async (req, next) => {
+      const base = await next();
+      return await this.runRegisteredStages(req, base);
+    });
   }
 
   private sessionKey(providerId: string, sessionId: string): string {
@@ -190,6 +335,16 @@ export class ContextService extends Service {
       if (method === 'session/prompt' && sessionId && Array.isArray(rpc.message?.params?.prompt)) {
         const tr = this.ensureTracker(rpc.providerId, sessionId);
         this.flushAssistantBuf(tr);
+        if (rpc.message?.id !== undefined && rpc.message?.id !== null) {
+          const reqKey = `${rpc.providerId}::${String(rpc.message.id)}`;
+          this.pendingPromptReqIds.delete(reqKey);
+          this.pendingPromptReqIds.set(reqKey, sessionId);
+          while (this.pendingPromptReqIds.size > MAX_PENDING_PROMPT_REQS) {
+            const firstKey = this.pendingPromptReqIds.keys().next().value;
+            if (firstKey === undefined) break;
+            this.pendingPromptReqIds.delete(firstKey);
+          }
+        }
         const text = (rpc.message.params.prompt as any[])
           .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
           .map((b) => b.text)
@@ -210,16 +365,47 @@ export class ContextService extends Service {
         const upd = msg.params.update;
         const tr = this.ensureTracker(rpc.providerId, sessionId);
         if (upd.sessionUpdate === 'agent_message_chunk' && upd.content?.type === 'text' && upd.content.text) {
-          tr.streamingAssistantBuf += String(upd.content.text);
+          if (tr.streamingAssistantBuf.length < MAX_STREAMING_ASSISTANT_BUF) {
+            const remain = MAX_STREAMING_ASSISTANT_BUF - tr.streamingAssistantBuf.length;
+            tr.streamingAssistantBuf += String(upd.content.text).slice(0, remain);
+          }
         } else if (upd.sessionUpdate === 'usage_update') {
           if (typeof upd.used === 'number') tr.reportedUsedTokens = upd.used;
           if (typeof upd.size === 'number') tr.reportedContextWindow = upd.size;
         }
-      } else if (msg?.result?.stopReason && msg?.id !== undefined) {
-        // Flush any streaming assistant text for this provider when a prompt turn settles
-        for (const tr of this.trackers.values()) {
-          if (tr.providerId === rpc.providerId && tr.streamingAssistantBuf) {
-            this.flushAssistantBuf(tr);
+      } else if (
+        msg?.id !== undefined &&
+        msg?.id !== null &&
+        (msg?.result !== undefined || msg?.error !== undefined)
+      ) {
+        const reqKey = `${rpc.providerId}::${String(msg.id)}`;
+        const mappedSid = this.pendingPromptReqIds.get(reqKey);
+        if (mappedSid !== undefined) {
+          this.pendingPromptReqIds.delete(reqKey);
+        }
+        const explicitSid =
+          typeof msg.result?.sessionId === 'string' && msg.result.sessionId ? msg.result.sessionId : '';
+        const targetSid = explicitSid || mappedSid;
+        if (msg?.result?.stopReason) {
+          if (targetSid) {
+            const tr = this.trackers.get(this.sessionKey(rpc.providerId, targetSid));
+            if (tr?.streamingAssistantBuf) {
+              this.flushAssistantBuf(tr);
+            }
+          } else {
+            // Fallback only if unambiguous (single active streaming session for this provider)
+            const streaming = Array.from(this.trackers.values()).filter(
+              (tr) => tr.providerId === rpc.providerId && Boolean(tr.streamingAssistantBuf),
+            );
+            if (streaming.length === 1) {
+              this.flushAssistantBuf(streaming[0]);
+            }
+          }
+        } else if (msg?.error) {
+          // Only clear streamingAssistantBuf when msg.id matches a tracked session/prompt request (R8 F-12)
+          if (mappedSid) {
+            const tr = this.trackers.get(this.sessionKey(rpc.providerId, mappedSid));
+            if (tr) tr.streamingAssistantBuf = '';
           }
         }
       }
@@ -271,6 +457,68 @@ export class ContextService extends Service {
     return out;
   }
 
+  registerContextTransform(
+    stage: ContextPipelineStage,
+    priority: number,
+    fn: ContextTransformFn,
+    ownerCtx?: Context,
+  ): () => void {
+    const scope = ownerCtx ?? this.ctx;
+    const item = { id: ++this.transformSeq, priority, fn };
+    const dispose = scope.effect(() => {
+      const list = this.transforms.get(stage)!;
+      list.push(item);
+      list.sort((a, b) => a.priority - b.priority || a.id - b.id);
+      return () => {
+        const cur = this.transforms.get(stage);
+        if (!cur) return;
+        const idx = cur.indexOf(item);
+        if (idx >= 0) cur.splice(idx, 1);
+      };
+    }, `context.registerTransform(${stage}:${priority})`);
+    return () => {
+      void dispose();
+    };
+  }
+
+  private async runStage(
+    stage: ContextPipelineStage,
+    req: ContextAssembleRequest,
+    cur: ContextAssembleResult,
+  ): Promise<ContextAssembleResult> {
+    const list = this.transforms.get(stage);
+    if (!list || list.length === 0) return cur;
+    let nextCur = cur;
+    for (const entry of [...list]) {
+      nextCur = await entry.fn(req, nextCur);
+    }
+    return nextCur;
+  }
+
+  private async runRegisteredStages(
+    req: ContextAssembleRequest,
+    base: ContextAssembleResult,
+  ): Promise<ContextAssembleResult> {
+    let cur = base;
+    cur = await this.runStage('assemble', req, cur);
+    cur = await this.runStage('prune', req, cur);
+    const beforeCompactMessages = cur.messages;
+    const wasCompacted = Boolean(cur.compacted);
+    cur = await this.runStage('compact', req, cur);
+    if ((cur.compacted && !wasCompacted) || cur.messages !== beforeCompactMessages) {
+      cur = await this.runStage('prune', req, cur);
+    }
+    return cur;
+  }
+
+  async assemble(req: ContextAssembleRequest): Promise<ContextAssembleResult> {
+    return await this.ctx.waterfall('context/assemble', req, async () => ({
+      systemPrompt: req.systemPrompt,
+      messages: req.messages,
+      tools: req.tools,
+    }));
+  }
+
   registerCompactor(fn: SessionCompactorFn, ownerCtx?: Context): () => void {
     const scope = ownerCtx ?? this.ctx;
     const prev = this.compactorFn;
@@ -310,23 +558,155 @@ export class ContextService extends Service {
     tr.lastCompactedAt = new Date().toISOString();
   }
 
-  spillToolOutput(
+  cleanupSpills(): void {
+    void this.cleanupSpillsAsync();
+  }
+
+  private scheduleSpillCleanup(): void {
+    this.spillsSinceCleanup++;
+    if (this.cleanupRunning) return;
+    const now = Date.now();
+    if (
+      this.spillsSinceCleanup >= SPILL_CLEANUP_EVERY_N ||
+      now - this.lastSpillCleanupAt >= SPILL_CLEANUP_INTERVAL_MS
+    ) {
+      this.spillsSinceCleanup = 0;
+      this.lastSpillCleanupAt = now;
+      void this.cleanupSpillsAsync();
+    }
+  }
+
+  private async cleanupSpillsAsync(): Promise<void> {
+    if (this.cleanupRunning) return;
+    this.cleanupRunning = true;
+    try {
+      let topEntries: fs.Dirent[];
+      try {
+        topEntries = await fs.promises.readdir(this.spillsDir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      const now = Date.now();
+      const files: Array<{ full: string; mtimeMs: number; size: number }> = [];
+      const subdirs: string[] = [];
+
+      for (const ent of topEntries) {
+        const full = path.join(this.spillsDir, ent.name);
+        if (ent.isDirectory()) {
+          subdirs.push(full);
+          let inner: fs.Dirent[] = [];
+          try {
+            inner = await fs.promises.readdir(full, { withFileTypes: true });
+          } catch {
+            continue;
+          }
+          for (const sub of inner) {
+            if (!sub.isFile()) continue;
+            const subPath = path.join(full, sub.name);
+            try {
+              const st = await fs.promises.stat(subPath);
+              if (now - st.mtimeMs > SPILL_TTL_MS) {
+                await fs.promises.unlink(subPath);
+              } else {
+                files.push({ full: subPath, mtimeMs: st.mtimeMs, size: st.size });
+              }
+            } catch {
+              // ignore disappeared/unreadable spill file
+            }
+          }
+        } else if (ent.isFile()) {
+          try {
+            const st = await fs.promises.stat(full);
+            if (now - st.mtimeMs > SPILL_TTL_MS) {
+              await fs.promises.unlink(full);
+            } else {
+              files.push({ full, mtimeMs: st.mtimeMs, size: st.size });
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+
+      let totalBytes = files.reduce((acc, f) => acc + f.size, 0);
+      if (files.length > SPILL_MAX_FILES || totalBytes > SPILL_MAX_TOTAL_BYTES) {
+        files.sort((a, b) => a.mtimeMs - b.mtimeMs);
+        let remaining = files.length;
+        for (const f of files) {
+          if (remaining <= SPILL_MAX_FILES && totalBytes <= SPILL_MAX_TOTAL_BYTES) break;
+          try {
+            await fs.promises.unlink(f.full);
+            remaining--;
+            totalBytes -= f.size;
+          } catch {
+            // ignore
+          }
+        }
+      }
+
+      for (const dir of subdirs) {
+        try {
+          const rest = await fs.promises.readdir(dir);
+          if (rest.length === 0) await fs.promises.rmdir(dir);
+        } catch {
+          // ignore
+        }
+      }
+    } catch {
+      // ignore spill cleanup failures
+    } finally {
+      this.cleanupRunning = false;
+    }
+  }
+
+  isSessionSpillFile(sessionId: string, resolvedPath: string): boolean {
+    const sid = (sessionId || '').trim();
+    if (!sid || sid === '.' || sid === '..' || !resolvedPath) return false;
+    try {
+      const realSpillsDir = resolveRealPathWithMissingSuffix(this.spillsDir);
+      const safeSeg = sanitizeSegment(sid);
+      if (!safeSeg || safeSeg === '.' || safeSeg === '..') return false;
+      const sessionDir = path.join(realSpillsDir, safeSeg);
+      if (!fs.existsSync(sessionDir)) return false;
+      const dirLst = fs.lstatSync(sessionDir);
+      if (dirLst.isSymbolicLink() || !dirLst.isDirectory()) return false;
+      const targetLst = fs.lstatSync(resolvedPath);
+      if (targetLst.isSymbolicLink() || !targetLst.isFile()) return false;
+      const realSessionDir = fs.realpathSync(sessionDir);
+      if (path.dirname(realSessionDir) !== realSpillsDir) return false;
+      const realTarget = fs.realpathSync(resolvedPath);
+      return realTarget !== realSessionDir && isPathWithinRoot(realTarget, realSessionDir);
+    } catch {
+      return false;
+    }
+  }
+
+  async spillToolOutput(
     providerId: string,
     sessionId: string,
     toolCallId: string,
     toolName: string,
     fullOutput: string,
-  ): { filePath: string; totalChars: number; totalLines: number } {
+    precomputedLines?: number,
+  ): Promise<{ filePath: string; totalChars: number; totalLines: number }> {
     const dir = path.join(this.spillsDir, sanitizeSegment(sessionId));
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
     const fileName = `${Date.now()}_${sanitizeSegment(toolName)}_${sanitizeSegment(toolCallId)}.txt`;
     const filePath = path.join(dir, fileName);
-    fs.writeFileSync(filePath, fullOutput, { mode: 0o600 });
+    await fs.promises.writeFile(filePath, fullOutput, { mode: 0o600 });
     this.recordSpill(providerId, sessionId);
+    this.scheduleSpillCleanup();
+    let totalLines = precomputedLines;
+    if (totalLines === undefined) {
+      totalLines = 1;
+      for (let i = 0; i < fullOutput.length; i++) {
+        if (fullOutput.charCodeAt(i) === 10) totalLines++;
+      }
+    }
     return {
       filePath,
       totalChars: fullOutput.length,
-      totalLines: fullOutput.split('\n').length,
+      totalLines,
     };
   }
 
@@ -394,42 +774,91 @@ export class ContextService extends Service {
   async compactDirectSession(
     providerId: string,
     sessionId: string,
-    opts?: { focus?: string; trigger?: 'auto' | 'manual'; keepRecentMessages?: number },
+    opts?: {
+      focus?: string;
+      trigger?: 'auto' | 'manual';
+      keepRecentMessages?: number;
+      skipBusyCheck?: boolean;
+      signal?: AbortSignal;
+    },
   ): Promise<CompactSessionResult> {
     const handle = this.getDirectSession(providerId, sessionId);
     if (!handle) {
-      throw new Error(
+      throw notFound(
         `未找到可压缩的内置直连会话 (${providerId}/${sessionId})。外部桥接 CLI 会话不支持侵入内部历史，请使用「跨服务交接 (Handoff)」。`,
       );
     }
 
-    const trigger = opts?.trigger ?? 'manual';
-    const result = this.compactorFn
-      ? await this.compactorFn({
-          handle,
-          focus: opts?.focus,
-          trigger,
-          keepRecentMessages: opts?.keepRecentMessages,
-        })
-      : this.runBuiltinExtractiveCompact(handle, opts?.focus, opts?.keepRecentMessages ?? 4);
-
-    if (result.compacted) {
-      this.recordCompaction(providerId, sessionId);
-      const p = handle.getProvider();
-      const size = this.ctx.llm.getContextWindow(handle.getModel(), p.contextWindow);
-      await handle.notifyCompaction?.(result.summary, {
-        beforeTokens: result.beforeTokens,
-        afterTokens: result.afterTokens,
-        size,
-      });
-      this.ctx.emit('context/compacted', {
-        providerId,
-        sessionId,
-        trigger,
-        result,
-      });
+    if (opts?.signal?.aborted) {
+      const cur = handle.getMessages();
+      const curTokens = estimateMessagesTokens(cur);
+      return {
+        ok: true,
+        compacted: false,
+        reason: '压缩已取消',
+        beforeMessages: cur.length,
+        afterMessages: cur.length,
+        beforeTokens: curTokens,
+        afterTokens: curTokens,
+        summary: '',
+      };
     }
-    return result;
+
+    const trigger = opts?.trigger ?? 'manual';
+    if (trigger === 'manual' && !opts?.skipBusyCheck && handle.isBusy?.()) {
+      throw conflict('该会话正在执行中，请等待本轮回复结束或先取消后再手动压缩');
+    }
+    const key = this.sessionKey(providerId, sessionId);
+    if (this.compactingSessions.has(key)) {
+      if (trigger === 'manual') {
+        throw conflict('该会话正在执行上下文压缩，请稍候');
+      }
+      const cur = handle.getMessages();
+      const curTokens = estimateMessagesTokens(cur);
+      return {
+        ok: true,
+        compacted: false,
+        reason: '该会话已有正在进行的压缩任务',
+        beforeMessages: cur.length,
+        afterMessages: cur.length,
+        beforeTokens: curTokens,
+        afterTokens: curTokens,
+        summary: '',
+      };
+    }
+
+    this.compactingSessions.add(key);
+    try {
+      const result = this.compactorFn
+        ? await this.compactorFn({
+            handle,
+            focus: opts?.focus,
+            trigger,
+            keepRecentMessages: opts?.keepRecentMessages,
+            signal: opts?.signal,
+          })
+        : this.runBuiltinExtractiveCompact(handle, opts?.focus, opts?.keepRecentMessages ?? 4);
+
+      if (result.compacted) {
+        this.recordCompaction(providerId, sessionId);
+        const p = handle.getProvider();
+        const size = this.ctx.llm.getContextWindow(handle.getModel(), p.contextWindow);
+        await handle.notifyCompaction?.(result.summary, {
+          beforeTokens: result.beforeTokens,
+          afterTokens: result.afterTokens,
+          size,
+        });
+        this.ctx.emit('context/compacted', {
+          providerId,
+          sessionId,
+          trigger,
+          result,
+        });
+      }
+      return result;
+    } finally {
+      this.compactingSessions.delete(key);
+    }
   }
 
   runBuiltinExtractiveCompact(
@@ -437,15 +866,23 @@ export class ContextService extends Service {
     focus?: string,
     keepRecentMessages = 4,
   ): CompactSessionResult {
-    const messages = handle.getMessages();
-    const beforeMessages = messages.length;
-    const beforeTokens = estimateMessagesTokens(messages);
-    const keepCount = Math.max(2, Math.min(keepRecentMessages, beforeMessages - 1));
-    if (beforeMessages <= keepCount + 1) {
+    const plan = prepareCompactionPlan(handle.getMessages(), keepRecentMessages);
+    if (!plan.canCompact) {
+      return plan.result;
+    }
+    const { beforeMessages, beforeTokens, older } = plan;
+    const summary = buildExtractiveSummary(older, focus);
+    const nextMessages = buildCompactedMessages(
+      plan,
+      summary,
+      '已收到早期对话压缩摘要，我将基于上述上下文继续处理后续请求。',
+    );
+    const afterTokens = estimateMessagesTokens(nextMessages);
+    if (nextMessages.length >= beforeMessages && afterTokens >= beforeTokens) {
       return {
         ok: true,
         compacted: false,
-        reason: '当前会话消息较少，暂无需压缩',
+        reason: '无需重复压缩已有摘要',
         beforeMessages,
         afterMessages: beforeMessages,
         beforeTokens,
@@ -453,17 +890,7 @@ export class ContextService extends Service {
         summary: '',
       };
     }
-
-    const older = messages.slice(0, beforeMessages - keepCount);
-    const recent = messages.slice(beforeMessages - keepCount);
-    const summary = buildExtractiveSummary(older, focus);
-    const nextMessages: LlmMessage[] = [
-      { role: 'user', content: summary },
-      { role: 'assistant', content: '已收到早期对话压缩摘要，我将基于上述上下文继续处理后续请求。' },
-      ...recent,
-    ];
     handle.replaceMessages(nextMessages);
-    const afterTokens = estimateMessagesTokens(nextMessages);
     return {
       ok: true,
       compacted: true,
@@ -555,4 +982,127 @@ export class ContextService extends Service {
       summaryPreview: promptText.slice(0, 320),
     };
   }
+}
+
+export type CompactionPlan =
+  | { canCompact: false; result: CompactSessionResult }
+  | {
+      canCompact: true;
+      singleTurnToolLoop: boolean;
+      snapshot: LlmMessage[];
+      snapshotLen: number;
+      beforeMessages: number;
+      beforeTokens: number;
+      splitIdx: number;
+      older: LlmMessage[];
+      recent: LlmMessage[];
+      originalTask?: string;
+    };
+
+export function buildCompactedMessages(
+  plan: Extract<CompactionPlan, { canCompact: true }>,
+  summaryText: string,
+  ackText = '已加载早期上下文压缩摘要，将继续推进当前任务。',
+): LlmMessage[] {
+  if (plan.singleTurnToolLoop) {
+    const taskBlock = plan.originalTask?.trim() ? `[原始任务]\n${plan.originalTask.trim()}\n\n` : '';
+    const content = `${taskBlock}${summaryText}\n\n请结合以上早期步骤摘要与后续工具结果继续完成任务。`;
+    return [{ role: 'user', content }, ...plan.recent];
+  }
+  return [
+    { role: 'user', content: summaryText },
+    { role: 'assistant', content: ackText },
+    ...plan.recent,
+  ];
+}
+
+export function prepareCompactionPlan(
+  messages: readonly LlmMessage[],
+  keepRecentMessages = 4,
+): CompactionPlan {
+  const snapshot = messages.slice();
+  const snapshotLen = snapshot.length;
+  const beforeMessages = snapshotLen;
+  const beforeTokens = estimateMessagesTokens(snapshot);
+  const keepCount = Math.max(2, Math.min(keepRecentMessages, beforeMessages - 1));
+
+  const skip = (reason: string): CompactionPlan => ({
+    canCompact: false,
+    result: {
+      ok: true,
+      compacted: false,
+      reason,
+      beforeMessages,
+      afterMessages: beforeMessages,
+      beforeTokens,
+      afterTokens: beforeTokens,
+      summary: '',
+    },
+  });
+
+  if (beforeMessages <= keepCount + 1) {
+    return skip('当前会话消息较少，暂无需压缩');
+  }
+
+  const splitIdx = findSafeCompactSplitIndex(snapshot, keepCount);
+  const isAlreadyCompactedPrefix =
+    splitIdx === 2 &&
+    snapshot[0]?.role === 'user' &&
+    String(snapshot[0]?.content || '').startsWith('[上下文压缩摘要');
+  const userSplitRetainsHugeTail =
+    splitIdx >= 2 && snapshotLen - splitIdx > keepCount + 2;
+
+  if (splitIdx >= 2 && !isAlreadyCompactedPrefix && !userSplitRetainsHugeTail) {
+    return {
+      canCompact: true,
+      singleTurnToolLoop: false,
+      snapshot,
+      snapshotLen,
+      beforeMessages,
+      beforeTokens,
+      splitIdx,
+      older: snapshot.slice(0, splitIdx),
+      recent: snapshot.slice(splitIdx),
+    };
+  }
+
+  if (isAlreadyCompactedPrefix && snapshotLen - splitIdx <= keepCount) {
+    return skip('无需重复压缩已有摘要');
+  }
+
+  const trailingHit = findSafeTrailingToolSplitIndex(snapshot, keepCount);
+  if (trailingHit && trailingHit.splitIdx >= 2) {
+    return {
+      canCompact: true,
+      singleTurnToolLoop: true,
+      snapshot,
+      snapshotLen,
+      beforeMessages,
+      beforeTokens,
+      splitIdx: trailingHit.splitIdx,
+      older: snapshot.slice(0, trailingHit.splitIdx),
+      recent: snapshot.slice(trailingHit.splitIdx),
+      originalTask: extractOriginalTask(snapshot[trailingHit.lastUserIdx]?.content || ''),
+    };
+  }
+
+  if (userSplitRetainsHugeTail && !isAlreadyCompactedPrefix && splitIdx >= 2) {
+    return {
+      canCompact: true,
+      singleTurnToolLoop: false,
+      snapshot,
+      snapshotLen,
+      beforeMessages,
+      beforeTokens,
+      splitIdx,
+      older: snapshot.slice(0, splitIdx),
+      recent: snapshot.slice(splitIdx),
+    };
+  }
+
+  if (isAlreadyCompactedPrefix) {
+    return skip('无需重复压缩已有摘要');
+  }
+
+  return skip('当前会话尚无安全的 user 回合边界可供压缩');
 }

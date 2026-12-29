@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Bot,
   Check,
@@ -9,11 +9,19 @@ import {
   Play,
   Plus,
   RefreshCw,
+  ShieldAlert,
   Square,
   Trash2,
   X,
 } from 'lucide-react';
 import { api, getSavedToken } from '../api';
+import { classifyPermissionOption } from '../../../server/src/permission-classify';
+import { delayWithAbort, iterSseEvents } from '../../../server/src/sse';
+import {
+  applySubagentDelta,
+  applySubagentRecord,
+  applySubagentSnapshot,
+} from '../subagent-merge';
 import {
   SubagentOrchestratorOptions,
   SubagentRunRecord,
@@ -22,12 +30,15 @@ import {
 
 interface Props {
   open: boolean;
+  authenticated?: boolean;
   onClose: () => void;
   defaultCwd: string;
   activeProviderId: string;
   activeSessionId: string;
   onInsertOutput: (text: string) => void;
   onRunningCountChange?: (count: number) => void;
+  onPendingApprovalCountChange?: (count: number) => void;
+  onSubagentPermSync?: (runId: string, activeRequestId: string | null) => void;
 }
 
 interface DraftTaskRow {
@@ -56,14 +67,40 @@ function makeDraftRow(defaultProvider: string, index: number): DraftTaskRow {
   };
 }
 
+function inferPermissionDecision(opt: { optionId: string; kind?: string }): 'allow' | 'reject' | 'cancel' {
+  const cls = classifyPermissionOption(opt);
+  if (cls === 'allow_once' || cls === 'allow_always') return 'allow';
+  if (cls === 'cancel') return 'cancel';
+  return 'reject';
+}
+
+function formatRawInputSnippet(rawInput: unknown, maxChars: number): string {
+  if (rawInput === undefined || rawInput === null) return '';
+  let text = '';
+  if (typeof rawInput === 'string') {
+    text = rawInput.trim();
+  } else {
+    try {
+      text = JSON.stringify(rawInput, null, 2);
+    } catch {
+      text = String(rawInput);
+    }
+  }
+  if (!text || text === '{}' || text === '[]') return '';
+  return text.length > maxChars ? `${text.slice(0, maxChars)}…` : text;
+}
+
 export const SubagentsDrawer: React.FC<Props> = ({
   open,
+  authenticated,
   onClose,
   defaultCwd,
   activeProviderId,
   activeSessionId,
   onInsertOutput,
   onRunningCountChange,
+  onPendingApprovalCountChange,
+  onSubagentPermSync,
 }) => {
   const [runs, setRuns] = useState<SubagentRunRecord[]>([]);
   const [targets, setTargets] = useState<SubagentTargetProvider[]>([]);
@@ -74,95 +111,187 @@ export const SubagentsDrawer: React.FC<Props> = ({
   const [copiedId, setCopiedId] = useState('');
   const [busy, setBusy] = useState('');
   const [err, setErr] = useState('');
+  const [submittingPermIds, setSubmittingPermIds] = useState<Record<string, boolean>>({});
+  const [permErrors, setPermErrors] = useState<Record<string, string>>({});
+  const [loadingDetailIds, setLoadingDetailIds] = useState<Record<string, boolean>>({});
+  const activeProviderIdRef = useRef(activeProviderId);
+  activeProviderIdRef.current = activeProviderId;
+  const onSubagentPermSyncRef = useRef(onSubagentPermSync);
+  onSubagentPermSyncRef.current = onSubagentPermSync;
+  const detailFetchPromisesRef = useRef<Map<string, Promise<SubagentRunRecord | null>>>(new Map());
+  const failedDetailSeqRef = useRef<Map<string, number>>(new Map());
+
+  const runningCnt = runs.filter((r) => r.status === 'running' || r.status === 'queued').length;
+  const pendingApprovalCnt = runs.filter((r) => Boolean(r.pendingPermission)).length;
 
   useEffect(() => {
     if (defaultCwd) setCwdInput(defaultCwd);
   }, [defaultCwd]);
 
   useEffect(() => {
-    const activeCnt = runs.filter((r) => r.status === 'running' || r.status === 'queued').length;
-    onRunningCountChange?.(activeCnt);
-  }, [runs, onRunningCountChange]);
+    onRunningCountChange?.(runningCnt);
+  }, [runningCnt, onRunningCountChange]);
+
+  useEffect(() => {
+    onPendingApprovalCountChange?.(pendingApprovalCnt);
+  }, [pendingApprovalCnt, onPendingApprovalCountChange]);
+
+  const ensureRunDetail = useCallback(async (runId: string): Promise<SubagentRunRecord | null> => {
+    const existingPromise = detailFetchPromisesRef.current.get(runId);
+    if (existingPromise) return existingPromise;
+
+    setLoadingDetailIds((prev) => ({ ...prev, [runId]: true }));
+    const reqPromise = (async (): Promise<SubagentRunRecord | null> => {
+      try {
+        const res = await api.getSubagent(runId);
+        if (res?.run) {
+          failedDetailSeqRef.current.delete(runId);
+          setRuns((prev) => applySubagentRecord(prev, res.run));
+          return res.run;
+        }
+        return null;
+      } catch (e) {
+        setErr(e instanceof Error ? e.message : String(e));
+        return null;
+      } finally {
+        detailFetchPromisesRef.current.delete(runId);
+        setLoadingDetailIds((prev) => {
+          if (!prev[runId]) return prev;
+          const next = { ...prev };
+          delete next[runId];
+          return next;
+        });
+      }
+    })();
+
+    detailFetchPromisesRef.current.set(runId, reqPromise);
+    return reqPromise;
+  }, []);
 
   const loadSnapshot = useCallback(async () => {
     try {
-      const res = await api.getSubagents(60);
-      setRuns(res.runs);
+      failedDetailSeqRef.current.clear();
+      const res = await api.listSubagents(60, 'summary');
+      setRuns((prev) => applySubagentSnapshot(prev, res.runs));
       setTargets(res.targets);
       setOptions(res.options);
       setDrafts((prev) =>
-        prev.length > 0 ? prev : [makeDraftRow(res.targets[0]?.id || activeProviderId || '', 0)],
+        prev.length > 0
+          ? prev
+          : [makeDraftRow(res.targets[0]?.id || activeProviderIdRef.current || '', 0)],
       );
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
     }
-  }, [activeProviderId]);
+  }, []);
 
-  // Subscribe to pure HTTP SSE stream while drawer is open
+  const shouldSubscribe = open || Boolean(authenticated) || runningCnt > 0 || pendingApprovalCnt > 0;
+  const sseFormat: 'delta' | 'summary' = open ? 'delta' : 'summary';
+
   useEffect(() => {
-    if (!open) return;
-    setErr('');
-    void loadSnapshot();
+    if (open) {
+      setErr('');
+    }
+  }, [open]);
+
+  // Lazily hydrate any expanded large terminal summaryOnly cards cleanly in an effect (never inside setRuns)
+  useEffect(() => {
+    if (!open || sseFormat !== 'delta') return;
+    for (const r of runs) {
+      if (!r.summaryOnly || !expandedIds[r.id]) continue;
+      const curSeq = typeof r.broadcastSeq === 'number' ? r.broadcastSeq : -1;
+      if (failedDetailSeqRef.current.get(r.id) === curSeq) continue;
+      void ensureRunDetail(r.id).then((fetched) => {
+        if (!fetched) {
+          failedDetailSeqRef.current.set(r.id, curSeq);
+        }
+      });
+    }
+  }, [open, sseFormat, runs, expandedIds, ensureRunDetail]);
+
+  // Subscribe to lightweight metadata SSE (?format=summary) while closed and summary-snapshot delta stream while open
+  useEffect(() => {
+    if (!shouldSubscribe) return;
 
     const controller = new AbortController();
-    const token = getSavedToken();
+    const sseUrl =
+      sseFormat === 'delta'
+        ? '/api/subagents/events?format=delta&summarySnapshot=1'
+        : '/api/subagents/events?format=summary';
 
     const pump = async () => {
-      try {
-        const res = await fetch('/api/subagents/events', {
-          headers: token ? { Authorization: `Bearer ${token}` } : {},
-          signal: controller.signal,
-        });
-        if (!res.ok || !res.body) return;
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buf = '';
-        let curEvent = 'message';
-        let curData: string[] = [];
+      let attempt = 0;
+      while (!controller.signal.aborted) {
+        try {
+          const token = getSavedToken();
+          const res = await fetch(sseUrl, {
+            headers: token ? { Authorization: `Bearer ${token}` } : {},
+            signal: controller.signal,
+          });
+          if (!res.ok || !res.body) {
+            throw new Error(`SSE HTTP ${res.status}`);
+          }
+          attempt = 0;
 
-        const flush = () => {
-          if (!curData.length) return;
-          const raw = curData.join('\n');
-          try {
-            const parsed = JSON.parse(raw);
-            if (curEvent === 'snapshot' && Array.isArray(parsed.runs)) {
-              setRuns(parsed.runs);
-              if (Array.isArray(parsed.targets)) setTargets(parsed.targets);
-              if (parsed.options) setOptions(parsed.options);
-            } else if (curEvent === 'subagent' && parsed?.id) {
-              setRuns((prev) => {
-                const idx = prev.findIndex((r) => r.id === parsed.id);
-                if (idx >= 0) {
-                  const next = [...prev];
-                  next[idx] = parsed;
-                  return next;
+          for await (const frame of iterSseEvents(res.body, controller.signal)) {
+            if (controller.signal.aborted) break;
+            try {
+              const parsed = JSON.parse(frame.data);
+              if (frame.event === 'snapshot' && Array.isArray(parsed.runs)) {
+                setRuns((prev) => applySubagentSnapshot(prev, parsed.runs));
+                const sync = onSubagentPermSyncRef.current;
+                if (sync) {
+                  for (const r of parsed.runs as SubagentRunRecord[]) {
+                    if (!r?.id) continue;
+                    const terminal =
+                      r.status === 'completed' || r.status === 'failed' || r.status === 'cancelled';
+                    sync(r.id, terminal ? null : (r.pendingPermission?.requestId ?? null));
+                  }
                 }
-                return [parsed, ...prev];
-              });
+                if (Array.isArray(parsed.targets)) {
+                  setTargets(parsed.targets);
+                  setDrafts((prev) =>
+                    prev.length > 0
+                      ? prev
+                      : [makeDraftRow(parsed.targets[0]?.id || activeProviderIdRef.current || '', 0)],
+                  );
+                }
+                if (parsed.options) setOptions(parsed.options);
+              } else if (frame.event === 'subagent' && parsed?.id) {
+                setRuns((prev) => applySubagentRecord(prev, parsed));
+                const terminal =
+                  parsed.status === 'completed' ||
+                  parsed.status === 'failed' ||
+                  parsed.status === 'cancelled';
+                onSubagentPermSyncRef.current?.(
+                  parsed.id,
+                  terminal ? null : (parsed.pendingPermission?.requestId ?? null),
+                );
+              } else if (frame.event === 'subagent_delta' && parsed?.id) {
+                setRuns((prev) => applySubagentDelta(prev, parsed));
+                const terminal =
+                  parsed.status === 'completed' ||
+                  parsed.status === 'failed' ||
+                  parsed.status === 'cancelled';
+                if (terminal || 'pendingPermission' in parsed) {
+                  onSubagentPermSyncRef.current?.(
+                    parsed.id,
+                    terminal ? null : (parsed.pendingPermission?.requestId ?? null),
+                  );
+                }
+              }
+            } catch {
+              // ignore malformed frame
             }
-          } catch {
-            // ignore malformed frame
           }
-          curEvent = 'message';
-          curData = [];
-        };
-
-        while (!controller.signal.aborted) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buf += decoder.decode(value, { stream: true });
-          const lines = buf.split('\n');
-          buf = lines.pop() ?? '';
-          for (const rawLine of lines) {
-            const line = rawLine.replace(/\r$/, '');
-            if (line === '') flush();
-            else if (line.startsWith(':')) continue;
-            else if (line.startsWith('event:')) curEvent = line.slice(6).trim();
-            else if (line.startsWith('data:')) curData.push(line.slice(5).trimStart());
-          }
+        } catch {
+          // reconnect with backoff unless unmounted/aborted
         }
-      } catch {
-        // stream closed on unmount
+
+        if (controller.signal.aborted) break;
+        attempt += 1;
+        const delayMs = Math.min(8000, Math.round(1000 * Math.pow(1.6, Math.min(attempt - 1, 5))));
+        await delayWithAbort(delayMs, controller.signal);
       }
     };
     void pump();
@@ -170,7 +299,7 @@ export const SubagentsDrawer: React.FC<Props> = ({
     return () => {
       controller.abort();
     };
-  }, [open, loadSnapshot]);
+  }, [shouldSubscribe, sseFormat]);
 
   if (!open) return null;
 
@@ -194,6 +323,13 @@ export const SubagentsDrawer: React.FC<Props> = ({
           readonly: d.readonly,
         })),
       );
+      setRuns((prev) => {
+        let next = prev;
+        for (const r of res.runs) {
+          next = applySubagentRecord(next, r);
+        }
+        return next;
+      });
       setExpandedIds((prev) => {
         const next = { ...prev };
         for (const r of res.runs) next[r.id] = true;
@@ -217,7 +353,210 @@ export const SubagentsDrawer: React.FC<Props> = ({
     }
   };
 
-  const runningCnt = runs.filter((r) => r.status === 'running' || r.status === 'queued').length;
+  const handleCopyRunOutput = async (run: SubagentRunRecord) => {
+    let text = run.output;
+    if (run.summaryOnly) {
+      failedDetailSeqRef.current.delete(run.id);
+      const full = await ensureRunDetail(run.id);
+      if (!full) return;
+      text = full.output;
+    }
+    if (text) {
+      await handleCopy(run.id, text);
+    }
+  };
+
+  const handleQuoteRunOutput = async (run: SubagentRunRecord) => {
+    let fullRun = run;
+    if (run.summaryOnly) {
+      failedDetailSeqRef.current.delete(run.id);
+      const fetched = await ensureRunDetail(run.id);
+      if (!fetched) return;
+      fullRun = fetched;
+    }
+    if (!fullRun.output) return;
+    onInsertOutput(
+      `[子代理「${fullRun.role} / ${fullRun.providerId}」汇报结果]\n${fullRun.output}\n`,
+    );
+    onClose();
+  };
+
+  const handleToggleExpand = (run: SubagentRunRecord) => {
+    const nextOpen = !expandedIds[run.id];
+    if (nextOpen) {
+      failedDetailSeqRef.current.delete(run.id);
+    }
+    setExpandedIds((prev) => ({ ...prev, [run.id]: nextOpen }));
+  };
+
+  const handleRespondPermission = async (
+    runId: string,
+    requestId: string,
+    decision: 'allow' | 'reject' | 'cancel',
+    optionId?: string,
+  ) => {
+    if (submittingPermIds[requestId]) return;
+    setSubmittingPermIds((prev) => ({ ...prev, [requestId]: true }));
+    setPermErrors((prev) => {
+      if (!prev[requestId]) return prev;
+      const next = { ...prev };
+      delete next[requestId];
+      return next;
+    });
+    try {
+      const res = await api.respondSubagentPermission(runId, requestId, decision, optionId);
+      if (res?.run) {
+        setRuns((prev) => applySubagentRecord(prev, res.run));
+      }
+    } catch (e) {
+      setPermErrors((prev) => ({
+        ...prev,
+        [requestId]: e instanceof Error ? e.message : String(e),
+      }));
+    } finally {
+      setSubmittingPermIds((prev) => {
+        const next = { ...prev };
+        delete next[requestId];
+        return next;
+      });
+    }
+  };
+
+  const renderPendingPermissionBanner = (run: SubagentRunRecord, compact: boolean) => {
+    const perm = run.pendingPermission;
+    if (!perm) return null;
+    const isSubmitting = Boolean(submittingPermIds[perm.requestId]);
+    const permErr = permErrors[perm.requestId];
+    const snippet = formatRawInputSnippet(perm.rawInput, compact ? 220 : 600);
+    const hasOptions = Array.isArray(perm.options) && perm.options.length > 0;
+    const hasCancelOpt = hasOptions && perm.options.some((o) => inferPermissionDecision(o) === 'cancel');
+
+    return (
+      <div
+        onClick={(e) => e.stopPropagation()}
+        style={{
+          padding: compact ? '8px 10px' : '10px 12px',
+          borderRadius: 10,
+          border: '1px solid var(--warn)',
+          background: 'var(--warn-soft)',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 7,
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', color: 'var(--warn-text)' }}>
+          <ShieldAlert size={14} />
+          <strong style={{ fontSize: 12.5 }}>需要审批此子代理操作</strong>
+          <span className="badge mono">{perm.kind || 'other'}</span>
+          <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-primary)', wordBreak: 'break-word' }}>
+            {perm.title}
+          </span>
+        </div>
+
+        {snippet &&
+          (compact ? (
+            <div
+              className="mono"
+              style={{
+                fontSize: 11.5,
+                color: 'var(--text-secondary)',
+                background: 'var(--bg-surface)',
+                border: '1px solid var(--border-subtle)',
+                borderRadius: 7,
+                padding: '5px 8px',
+                whiteSpace: 'pre-wrap',
+                wordBreak: 'break-word',
+                maxHeight: 68,
+                overflow: 'hidden',
+              }}
+            >
+              {snippet}
+            </div>
+          ) : (
+            <pre
+              className="code-block-plain"
+              style={{
+                maxHeight: 140,
+                margin: 0,
+                fontSize: 11.5,
+                whiteSpace: 'pre-wrap',
+                wordBreak: 'break-word',
+              }}
+            >
+              {snippet}
+            </pre>
+          ))}
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          {hasOptions ? (
+            <>
+              {perm.options.map((opt) => {
+                const decision = inferPermissionDecision(opt);
+                const btnCls =
+                  decision === 'allow'
+                    ? 'btn btn-sm btn-primary'
+                    : decision === 'reject'
+                      ? 'btn btn-sm btn-danger'
+                      : 'btn btn-sm';
+                return (
+                  <button
+                    key={opt.optionId}
+                    className={btnCls}
+                    disabled={isSubmitting}
+                    onClick={() =>
+                      void handleRespondPermission(run.id, perm.requestId, decision, opt.optionId)
+                    }
+                  >
+                    {opt.name || opt.optionId}
+                  </button>
+                );
+              })}
+              {!hasCancelOpt && (
+                <button
+                  className="btn btn-sm"
+                  disabled={isSubmitting}
+                  onClick={() => void handleRespondPermission(run.id, perm.requestId, 'cancel')}
+                >
+                  取消
+                </button>
+              )}
+            </>
+          ) : (
+            <>
+              <button
+                className="btn btn-sm btn-primary"
+                disabled={isSubmitting}
+                onClick={() => void handleRespondPermission(run.id, perm.requestId, 'allow')}
+              >
+                允许
+              </button>
+              <button
+                className="btn btn-sm btn-danger"
+                disabled={isSubmitting}
+                onClick={() => void handleRespondPermission(run.id, perm.requestId, 'reject')}
+              >
+                拒绝
+              </button>
+              <button
+                className="btn btn-sm"
+                disabled={isSubmitting}
+                onClick={() => void handleRespondPermission(run.id, perm.requestId, 'cancel')}
+              >
+                取消
+              </button>
+            </>
+          )}
+          {isSubmitting && (
+            <span style={{ fontSize: 11.5, color: 'var(--text-tertiary)' }}>正在提交审批决策...</span>
+          )}
+        </div>
+
+        {permErr && (
+          <div style={{ fontSize: 11.5, color: 'var(--err-text)' }}>审批提交失败：{permErr}</div>
+        )}
+      </div>
+    );
+  };
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -229,6 +568,11 @@ export const SubagentsDrawer: React.FC<Props> = ({
             {runningCnt > 0 && (
               <span className="badge accent">
                 <span className="dot ok" /> {runningCnt} 个执行中
+              </span>
+            )}
+            {pendingApprovalCnt > 0 && (
+              <span className="badge warn">
+                <span className="dot warn" /> {pendingApprovalCnt} 个待审批
               </span>
             )}
           </div>
@@ -436,6 +780,11 @@ export const SubagentsDrawer: React.FC<Props> = ({
               runs.map((run) => {
                 const st = STATUS_META[run.status] || { label: run.status, cls: '' };
                 const isOpen = Boolean(expandedIds[run.id]);
+                const isLoadingDetail = Boolean(loadingDetailIds[run.id]);
+                const toolCallCount = run.summaryOnly
+                  ? (run.toolCallCount ?? run.toolCalls.length)
+                  : run.toolCalls.length;
+                const hasOutput = Boolean(run.output) || (run.outputLength ?? 0) > 0;
                 return (
                   <div
                     key={run.id}
@@ -450,9 +799,7 @@ export const SubagentsDrawer: React.FC<Props> = ({
                         gap: 10,
                         cursor: 'pointer',
                       }}
-                      onClick={() =>
-                        setExpandedIds((prev) => ({ ...prev, [run.id]: !prev[run.id] }))
-                      }
+                      onClick={() => handleToggleExpand(run)}
                     >
                       <div style={{ flex: 1, minWidth: 0 }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
@@ -462,9 +809,14 @@ export const SubagentsDrawer: React.FC<Props> = ({
                           <span className={`badge ${st.cls}`}>
                             {run.status === 'running' && <span className="dot ok" />} {st.label}
                           </span>
+                          {run.pendingPermission && (
+                            <span className="badge warn">
+                              <span className="dot warn" /> 待审批
+                            </span>
+                          )}
                           <span className="badge">{run.readonly ? '只读' : '可写'}</span>
-                          {run.toolCalls.length > 0 && (
-                            <span className="badge">工具调用 {run.toolCalls.length}</span>
+                          {toolCallCount > 0 && (
+                            <span className="badge">工具调用 {toolCallCount}</span>
                           )}
                           {run.durationMs !== null && run.durationMs !== undefined && (
                             <span className="mono" style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>
@@ -503,23 +855,20 @@ export const SubagentsDrawer: React.FC<Props> = ({
                             <Square size={11} /> 取消
                           </button>
                         )}
-                        {run.output && (
+                        {hasOutput && (
                           <>
                             <button
                               className="btn btn-sm"
-                              onClick={() => void handleCopy(run.id, run.output)}
+                              disabled={isLoadingDetail}
+                              onClick={() => void handleCopyRunOutput(run)}
                             >
                               {copiedId === run.id ? <Check size={12} /> : <Copy size={12} />} 复制
                             </button>
                             <button
                               className="btn btn-sm btn-primary"
+                              disabled={isLoadingDetail}
                               title="将子代理结果插入主对话输入框"
-                              onClick={() => {
-                                onInsertOutput(
-                                  `[子代理「${run.role} / ${run.providerId}」汇报结果]\n${run.output}\n`,
-                                );
-                                onClose();
-                              }}
+                              onClick={() => void handleQuoteRunOutput(run)}
                             >
                               <CornerDownLeft size={12} /> 引用到对话
                             </button>
@@ -539,8 +888,11 @@ export const SubagentsDrawer: React.FC<Props> = ({
                       </div>
                     </div>
 
+                    {!isOpen && run.pendingPermission && renderPendingPermissionBanner(run, true)}
+
                     {isOpen && (
                       <div style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingTop: 4 }}>
+                        {run.pendingPermission && renderPendingPermissionBanner(run, false)}
                         {run.toolCalls.length > 0 && (
                           <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
                             {run.toolCalls.map((tc, i) => (
@@ -573,7 +925,12 @@ export const SubagentsDrawer: React.FC<Props> = ({
                             margin: 0,
                           }}
                         >
-                          {run.output || (run.status === 'running' ? '正在等待子代理输出...' : '（无文本输出）')}
+                          {run.output ||
+                            (isLoadingDetail
+                              ? '正在加载子代理完整输出...'
+                              : run.status === 'running'
+                                ? '正在等待子代理输出...'
+                                : '（无文本输出）')}
                         </pre>
                       </div>
                     )}

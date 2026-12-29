@@ -4,9 +4,38 @@ import http, { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Context } from '@deepseek-ai/cordis';
+import { toSubagentMetadataRecord, type SubagentStreamFormat } from './cordis/subagents-service.js';
+import { DomainError } from './errors.js';
 import { ProviderManager } from './manager.js';
-import { clearAuditLogBuffer, getAuditLogSnapshot } from './plugins/audit-logger.js';
 import { SessionStateStore } from './session-store.js';
+
+export class HttpError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'HttpError';
+  }
+}
+
+function classifyHttpError(err: unknown): { status: number; message: string } {
+  if (err instanceof HttpError) {
+    return { status: err.status, message: err.message };
+  }
+  if (err instanceof DomainError) {
+    return { status: err.statusCode, message: err.message };
+  }
+  const anyErr = err as any;
+  if (typeof anyErr?.statusCode === 'number' && anyErr.statusCode >= 400 && anyErr.statusCode < 600) {
+    return { status: anyErr.statusCode, message: err instanceof Error ? err.message : String(err) };
+  }
+  if (anyErr?.name === 'ZodError' || err instanceof SyntaxError || err instanceof URIError) {
+    return { status: 400, message: err instanceof Error ? err.message : String(err) };
+  }
+  const message = err instanceof Error ? err.message : String(err);
+  return { status: 500, message };
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -23,11 +52,20 @@ const MIME_TYPES: Record<string, string> = {
   '.map': 'application/json; charset=utf-8',
 };
 
+const SECURITY_HEADERS: Record<string, string> = {
+  'X-Frame-Options': 'DENY',
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'no-referrer',
+  'Content-Security-Policy':
+    "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; object-src 'none'",
+};
+
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   const body = JSON.stringify(payload);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    ...SECURITY_HEADERS,
   });
   res.end(body);
 }
@@ -39,20 +77,23 @@ async function readJsonBody(req: IncomingMessage, maxBytes = 4 * 1024 * 1024): P
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
     if (total > maxBytes) {
-      throw new Error('请求体超过大小限制');
+      throw new HttpError(413, '请求体超过大小限制');
     }
     chunks.push(buf);
   }
   const raw = Buffer.concat(chunks).toString('utf8').trim();
   if (!raw) return {};
-  return JSON.parse(raw);
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new HttpError(400, '请求体不是合法的 JSON');
+  }
 }
 
 function timingSafeEqualStr(a: string, b: string): boolean {
-  const ba = Buffer.from(a);
-  const bb = Buffer.from(b);
-  if (ba.length !== bb.length) return false;
-  return crypto.timingSafeEqual(ba, bb);
+  const ha = crypto.createHash('sha256').update(a, 'utf8').digest();
+  const hb = crypto.createHash('sha256').update(b, 'utf8').digest();
+  return crypto.timingSafeEqual(ha, hb);
 }
 
 export interface HttpServerOptions {
@@ -69,17 +110,73 @@ export function createBridgeHttpServer(manager: ProviderManager, opts: HttpServe
   const sessionStore = opts.cordisCtx?.sessions ?? new SessionStateStore();
   const cordisCtx = opts.cordisCtx;
 
+  const hostForUrl =
+    opts.host.includes(':') && !opts.host.startsWith('[') ? `[${opts.host}]` : opts.host;
+
+  const extraOrigins = (process.env.ACP_ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
   const allowedOrigins = new Set<string>([
+    `http://${hostForUrl}:${opts.port}`,
     `http://127.0.0.1:${opts.port}`,
     `http://localhost:${opts.port}`,
-    `http://127.0.0.1:5173`,
-    `http://localhost:5173`,
+    `http://[::1]:${opts.port}`,
+    ...(process.env.ACP_DEV_CORS === '1'
+      ? ['http://127.0.0.1:5173', 'http://localhost:5173']
+      : []),
+    ...extraOrigins,
   ]);
+
+  const allowedHostnames = new Set<string>(['127.0.0.1', 'localhost', '[::1]', '::1']);
+  const normListenHost = opts.host.trim().toLowerCase();
+  if (normListenHost && normListenHost !== '0.0.0.0' && normListenHost !== '::') {
+    allowedHostnames.add(normListenHost);
+    allowedHostnames.add(hostForUrl.toLowerCase());
+  }
+  for (const rawOrigin of extraOrigins) {
+    try {
+      allowedHostnames.add(new URL(rawOrigin).hostname.toLowerCase());
+    } catch {
+      // ignore malformed origin entry
+    }
+  }
+
+  const checkHost = (req: IncomingMessage): boolean => {
+    const rawHost = req.headers.host;
+    if (!rawHost) return false;
+    try {
+      const parsed = new URL(`http://${rawHost}`);
+      return allowedHostnames.has(parsed.hostname.toLowerCase());
+    } catch {
+      return false;
+    }
+  };
+
+  const isSameOriginLoopback = (origin: string, reqHost?: string): boolean => {
+    if (!reqHost) return false;
+    try {
+      const u = new URL(origin);
+      const isLoopback =
+        u.hostname === '127.0.0.1' ||
+        u.hostname === 'localhost' ||
+        u.hostname === '[::1]' ||
+        u.hostname === '::1';
+      return (
+        (u.protocol === 'http:' || u.protocol === 'https:') &&
+        isLoopback &&
+        u.host.toLowerCase() === reqHost.toLowerCase()
+      );
+    } catch {
+      return false;
+    }
+  };
 
   const checkOrigin = (req: IncomingMessage, res: ServerResponse): boolean => {
     const origin = req.headers.origin;
     if (!origin) return true; // Same-origin GET or curl/CLI
-    if (allowedOrigins.has(origin)) {
+    if (allowedOrigins.has(origin) || isSameOriginLoopback(origin, req.headers.host)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, Last-Event-ID');
@@ -98,7 +195,7 @@ export function createBridgeHttpServer(manager: ProviderManager, opts: HttpServe
 
   const serveStatic = (urlPath: string, res: ServerResponse): void => {
     if (!fs.existsSync(webDist)) {
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', ...SECURITY_HEADERS });
       res.end(
         `<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#0f172a;color:#e2e8f0">
           <h2>acp-bridge-server API 已启动</h2>
@@ -116,26 +213,65 @@ export function createBridgeHttpServer(manager: ProviderManager, opts: HttpServe
       res.end('Forbidden');
       return;
     }
-    if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+    let stat: fs.Stats | null = null;
+    try {
+      stat = fs.statSync(filePath);
+    } catch {
+      stat = null;
+    }
+    if (!stat || stat.isDirectory()) {
       filePath = path.join(webDist, 'index.html');
+      try {
+        stat = fs.statSync(filePath);
+      } catch {
+        stat = null;
+      }
+    }
+    if (!stat || !stat.isFile()) {
+      sendJson(res, 404, { error: '静态资源暂不可用（前端可能正在重建）' });
+      return;
     }
     const ext = path.extname(filePath);
     const mime = MIME_TYPES[ext] || 'application/octet-stream';
-    const headers: Record<string, string> = { 'Content-Type': mime };
+    const headers: Record<string, string> = { 'Content-Type': mime, ...SECURITY_HEADERS };
     if (ext === '.html') {
       headers['Cache-Control'] = 'no-store, no-cache, must-revalidate';
     } else if (urlPath.startsWith('/assets/')) {
       headers['Cache-Control'] = 'public, max-age=31536000, immutable';
     }
-    res.writeHead(200, headers);
-    fs.createReadStream(filePath).pipe(res);
+    const stream = fs.createReadStream(filePath);
+    stream.on('open', () => {
+      if (res.writableEnded || res.destroyed) {
+        stream.destroy();
+        return;
+      }
+      if (!res.headersSent) {
+        res.writeHead(200, headers);
+      }
+      stream.pipe(res);
+    });
+    stream.on('error', () => {
+      if (!res.headersSent) {
+        sendJson(res, 404, { error: '读取静态资源失败' });
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    });
+    res.on('close', () => {
+      stream.destroy();
+    });
   };
 
   const server = http.createServer(async (req, res) => {
     try {
-      const urlObj = new URL(req.url || '/', `http://${opts.host}:${opts.port}`);
+      const urlObj = new URL(req.url || '/', `http://${hostForUrl}:${opts.port}`);
       const pathname = urlObj.pathname;
       const method = (req.method || 'GET').toUpperCase();
+
+      if (!checkHost(req)) {
+        sendJson(res, 403, { error: 'Host 头不被允许（防 DNS Rebinding 保护）' });
+        return;
+      }
 
       if (!checkOrigin(req, res)) {
         sendJson(res, 403, { error: 'Origin 不被允许（仅限本机同源访问）' });
@@ -158,9 +294,7 @@ export function createBridgeHttpServer(manager: ProviderManager, opts: HttpServe
         const activePlugins = cordisCtx
           ? cordisCtx.plugins.listPublicPlugins().filter((p) => p.state === 'active').length
           : 0;
-        const runningSubagents = cordisCtx
-          ? cordisCtx.subagents.list(50).filter((r) => r.status === 'running' || r.status === 'queued').length
-          : 0;
+        const runningSubagents = cordisCtx ? cordisCtx.subagents.getActiveCount() : 0;
         sendJson(res, 200, {
           ok: true,
           name: 'acp-bridge-server',
@@ -245,9 +379,14 @@ export function createBridgeHttpServer(manager: ProviderManager, opts: HttpServe
           return;
         }
         const limit = Number(urlObj.searchParams.get('limit') || 50);
+        const safeLimit = Number.isFinite(limit) ? limit : 50;
+        const view = urlObj.searchParams.get('view');
         sendJson(res, 200, {
           ok: true,
-          runs: cordisCtx.subagents.list(Number.isFinite(limit) ? limit : 50),
+          runs:
+            view === 'summary'
+              ? cordisCtx.subagents.listSummaries(safeLimit)
+              : cordisCtx.subagents.list(safeLimit),
           options: cordisCtx.subagents.getOptions(),
           targets: cordisCtx.subagents.listTargetProviders(),
         });
@@ -276,13 +415,31 @@ export function createBridgeHttpServer(manager: ProviderManager, opts: HttpServe
           return;
         }
         const cleared = cordisCtx.subagents.clearFinished();
-        sendJson(res, 200, { ok: true, cleared, runs: cordisCtx.subagents.list(50) });
+        const view = urlObj.searchParams.get('view');
+        sendJson(res, 200, {
+          ok: true,
+          cleared,
+          runs:
+            view === 'summary'
+              ? cordisCtx.subagents.listSummaries(50)
+              : cordisCtx.subagents.list(50),
+        });
         return;
       }
 
       if (pathname === '/api/subagents/events' && method === 'GET') {
         if (!cordisCtx) {
           sendJson(res, 503, { error: 'Cordis 子代理服务未初始化' });
+          return;
+        }
+        const filterRunId = urlObj.searchParams.get('runId')?.trim() || '';
+        const rawFormat = urlObj.searchParams.get('format');
+        const format: SubagentStreamFormat =
+          rawFormat === 'delta' ? 'delta' : rawFormat === 'summary' ? 'summary' : 'full';
+        const summarySnapshot = urlObj.searchParams.get('summarySnapshot') === '1';
+        const initialSingle = filterRunId ? cordisCtx.subagents.get(filterRunId) : null;
+        if (filterRunId && !initialSingle) {
+          sendJson(res, 404, { error: `Subagent run "${filterRunId}" 不存在` });
           return;
         }
         res.writeHead(200, {
@@ -295,24 +452,66 @@ export function createBridgeHttpServer(manager: ProviderManager, opts: HttpServe
           if (res.writableEnded || res.destroyed) return;
           res.write(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`);
         };
-        const unsub = cordisCtx.subagents.subscribe((run) => {
-          writeEvent('subagent', run);
-        });
-        writeEvent('snapshot', {
-          runs: cordisCtx.subagents.list(50),
-          options: cordisCtx.subagents.getOptions(),
-          targets: cordisCtx.subagents.listTargetProviders(),
-        });
+        let cleaned = false;
+        let unsub: (() => void) | null = null;
+        let keepAlive: ReturnType<typeof setInterval> | null = null;
+        const cleanup = () => {
+          if (cleaned) return;
+          cleaned = true;
+          if (keepAlive) {
+            clearInterval(keepAlive);
+            keepAlive = null;
+          }
+          const fn = unsub;
+          unsub = null;
+          fn?.();
+        };
+        unsub = cordisCtx.subagents.subscribe(
+          (run, fullFrame, deltaFrame) => {
+            if (res.writableEnded || res.destroyed) return;
+            if (format === 'delta' && deltaFrame) {
+              res.write(deltaFrame);
+            } else if (fullFrame) {
+              res.write(fullFrame);
+            } else {
+              writeEvent('subagent', format === 'summary' ? toSubagentMetadataRecord(run) : run);
+            }
+          },
+          filterRunId || undefined,
+          {
+            format,
+            onClose: () => {
+              cleanup();
+              if (!res.writableEnded && !res.destroyed) {
+                res.end();
+              }
+            },
+          },
+        );
+        if (filterRunId) {
+          const single = cordisCtx.subagents.get(filterRunId) ?? initialSingle;
+          writeEvent('snapshot', {
+            runs: single ? [format === 'summary' ? toSubagentMetadataRecord(single) : single] : [],
+          });
+        } else {
+          const runs =
+            format === 'summary'
+              ? cordisCtx.subagents.listMetadata(50)
+              : summarySnapshot
+                ? cordisCtx.subagents.listSummaries(50)
+                : cordisCtx.subagents.list(50);
+          writeEvent('snapshot', {
+            runs,
+            options: cordisCtx.subagents.getOptions(),
+            targets: cordisCtx.subagents.listTargetProviders(),
+          });
+        }
         res.flushHeaders?.();
-        const keepAlive = setInterval(() => {
+        keepAlive = setInterval(() => {
           if (!res.writableEnded && !res.destroyed) {
             res.write(`: keepalive ${Date.now()}\n\n`);
           }
         }, 15000);
-        const cleanup = () => {
-          clearInterval(keepAlive);
-          unsub();
-        };
         req.on('close', cleanup);
         req.on('error', cleanup);
         return;
@@ -361,7 +560,14 @@ export function createBridgeHttpServer(manager: ProviderManager, opts: HttpServe
         }
         if (!subAct && method === 'DELETE') {
           cordisCtx.subagents.remove(runId);
-          sendJson(res, 200, { ok: true, runs: cordisCtx.subagents.list(50) });
+          const view = urlObj.searchParams.get('view');
+          sendJson(res, 200, {
+            ok: true,
+            runs:
+              view === 'summary'
+                ? cordisCtx.subagents.listSummaries(50)
+                : cordisCtx.subagents.list(50),
+          });
           return;
         }
       }
@@ -486,13 +692,17 @@ export function createBridgeHttpServer(manager: ProviderManager, opts: HttpServe
 
       if (pathname === '/api/plugins/audit-logs' && method === 'GET') {
         const limit = Number(urlObj.searchParams.get('limit') || 80);
-        sendJson(res, 200, getAuditLogSnapshot(Number.isFinite(limit) ? limit : 80));
+        const snap = cordisCtx
+          ? cordisCtx.acp.getAuditSnapshot(Number.isFinite(limit) ? limit : 80)
+          : { active: false, entries: [] };
+        sendJson(res, 200, snap);
         return;
       }
 
       if (pathname === '/api/plugins/audit-logs/clear' && method === 'POST') {
-        clearAuditLogBuffer();
-        sendJson(res, 200, { ok: true, ...getAuditLogSnapshot(80) });
+        if (cordisCtx) cordisCtx.acp.clearAudit();
+        const snap = cordisCtx ? cordisCtx.acp.getAuditSnapshot(80) : { active: false, entries: [] };
+        sendJson(res, 200, { ok: true, ...snap });
         return;
       }
 
@@ -681,10 +891,13 @@ export function createBridgeHttpServer(manager: ProviderManager, opts: HttpServe
           });
 
           const unsub = hub.subscribe(writeEnvelope);
+          res.write(`: connected seq=${hub.lastSeq}\n\n`);
+          res.write(
+            `event: ready\ndata: ${JSON.stringify({ instanceId: hub.instanceId, lastSeq: hub.currentSeq })}\n\n`,
+          );
           for (const missed of missedEvents) {
             writeEnvelope(missed);
           }
-          res.write(`: connected seq=${hub.lastSeq}\n\n`);
           res.flushHeaders?.();
           const keepAlive = setInterval(() => {
             if (!res.writableEnded && !res.destroyed) {
@@ -692,10 +905,21 @@ export function createBridgeHttpServer(manager: ProviderManager, opts: HttpServe
             }
           }, 15000);
 
+          let cleaned = false;
+          let unsubClose: () => void = () => {};
           const cleanup = () => {
+            if (cleaned) return;
+            cleaned = true;
             clearInterval(keepAlive);
             unsub();
+            unsubClose();
           };
+          unsubClose = hub.onClose(() => {
+            cleanup();
+            if (!res.writableEnded && !res.destroyed) {
+              res.end();
+            }
+          });
           req.on('close', cleanup);
           req.on('error', cleanup);
           return;
@@ -704,9 +928,9 @@ export function createBridgeHttpServer(manager: ProviderManager, opts: HttpServe
 
       sendJson(res, 404, { error: `未知接口: ${method} ${pathname}` });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const { status, message } = classifyHttpError(err);
       if (!res.headersSent) {
-        sendJson(res, 400, { error: msg });
+        sendJson(res, status, { error: message });
       } else if (!res.writableEnded) {
         res.end();
       }

@@ -1,3 +1,4 @@
+import path from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import { defineTool, type ToolRunContext } from '@deepseek-ai/dsh-tools';
 import {
@@ -5,7 +6,14 @@ import {
   AcpBridgeClient,
   type BridgeProviderInfo,
   candidateProviderIds,
+  expandHomePath,
 } from './client.js';
+import {
+  createBridgePermissionHandler,
+  resolveHostExecutionPolicy,
+  resolveSessionCwd,
+  resolveWorkspaceScopedPath,
+} from './policy.js';
 
 export interface BridgeToolsOptions {
   readonly client: AcpBridgeClient;
@@ -15,20 +23,35 @@ export interface BridgeToolsOptions {
   readonly defaultTimeoutMs: number;
 }
 
-function resolveSessionCwd(ctx: Context, exec: ToolRunContext, explicitCwd?: string): string {
-  if (explicitCwd && explicitCwd.trim()) return explicitCwd.trim();
-  const wdService = ctx.get('workingDirectory');
-  if (wdService && exec.agent?.session) {
-    const projected = wdService.get(exec.agent.session);
-    if (typeof projected === 'string' && projected.trim()) {
-      return projected.trim();
+function resolveDelegateCwd(
+  ctx: Context,
+  exec: ToolRunContext,
+  sandboxMode: 'read-only' | 'workspace-write' | 'danger-full-access',
+  explicitCwd?: string,
+): string {
+  const hostWorkspaceCwd = resolveSessionCwd(ctx, {
+    agent: exec.agent,
+    session: exec.agent?.session,
+  });
+  const trimmed = explicitCwd?.trim();
+  if (!trimmed) return hostWorkspaceCwd;
+  if (/[\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new Error(`acp_bridge_delegate: cwd contains invalid control characters`);
+  }
+  if (trimmed.startsWith('~') && trimmed !== '~' && !trimmed.startsWith('~/') && !trimmed.startsWith('~\\')) {
+    throw new Error(`acp_bridge_delegate: unsupported tilde path "${trimmed}"`);
+  }
+  if (sandboxMode !== 'danger-full-access') {
+    const scoped = resolveWorkspaceScopedPath(hostWorkspaceCwd, trimmed);
+    if (!scoped) {
+      throw new Error(
+        `acp_bridge_delegate: cwd "${trimmed}" escapes the current host session workspace "${hostWorkspaceCwd}" under sandbox mode "${sandboxMode}"`,
+      );
     }
+    return scoped;
   }
-  const headerCwd = exec.agent?.session?.header?.cwd;
-  if (typeof headerCwd === 'string' && headerCwd.trim()) {
-    return headerCwd.trim();
-  }
-  return process.cwd();
+  const expanded = expandHomePath(trimmed);
+  return path.isAbsolute(expanded) ? expanded : path.resolve(hostWorkspaceCwd, expanded);
 }
 
 function matchConfiguredAgent(providerId: string, configuredAgents: readonly string[]): string | undefined {
@@ -205,10 +228,11 @@ export function registerBridgeTools(ctx: Context, opts: BridgeToolsOptions): () 
     name: 'acp_bridge_delegate',
     host: 'independent',
     description:
-      'Run a task on any local logged-in ACP agent hosted by acp-bridge-server (codex, agy, claude, devin, cursor, ' +
+      'Run a task synchronously on any local logged-in ACP agent hosted by acp-bridge-server (codex, agy, claude, devin, cursor, ' +
       'gemini, opencode, or configured direct-api providers) and return its complete result. ' +
-      'Use this when you want explicit control over provider, readonly mode, model override, or working directory; ' +
-      'for non-blocking parallel subagent orchestration, prefer acp_codex / acp_agy / acp_claude / acp_devin / acp_cursor.',
+      'Use this for interactive workspace-write delegation (runs inside the open parent turn so DSH approval prompts work across web/cli/acp profiles), ' +
+      'or when you want explicit control over provider, readonly mode, model override, or working directory; ' +
+      'for non-blocking parallel read-only (or danger-full-access) subagent orchestration, prefer acp_codex / acp_agy / acp_claude / acp_devin / acp_cursor.',
     parameters: {
       provider: {
         type: 'string',
@@ -274,8 +298,14 @@ export function registerBridgeTools(ctx: Context, opts: BridgeToolsOptions): () 
     isConcurrencySafe: () => true,
     async execute(args: DelegateArgs, exec) {
       const target = args.provider.trim();
-      const cwd = resolveSessionCwd(ctx, exec, args.cwd);
-      const readonly = args.readonly !== undefined ? Boolean(args.readonly) : opts.defaultReadonly;
+      const policy = resolveHostExecutionPolicy(ctx, {
+        agent: exec.agent,
+        session: exec.agent?.session,
+        pluginPermission: opts.defaultReadonly ? 'reject' : 'allow',
+        requestedReadonly: args.readonly === true,
+        supportsInteractive: true,
+      });
+      const cwd = resolveDelegateCwd(ctx, exec, policy.sandboxMode, args.cwd);
       const timeoutMs =
         typeof args.timeout_ms === 'number' && Number.isFinite(args.timeout_ms) && args.timeout_ms >= 5_000
           ? args.timeout_ms
@@ -288,7 +318,9 @@ export function registerBridgeTools(ctx: Context, opts: BridgeToolsOptions): () 
           task: args.task,
           role: args.role?.trim() || `${displayName} (via acp-bridge-server)`,
           cwd,
-          readonly,
+          readonly: policy.readonly,
+          permissionMode: policy.permissionMode,
+          approvalMode: policy.approvalMode,
           ...(args.model?.trim() ? { model: args.model.trim() } : {}),
           ...(args.reasoning_effort?.trim() ? { reasoningEffort: args.reasoning_effort.trim() } : {}),
           timeoutMs,
@@ -296,16 +328,36 @@ export function registerBridgeTools(ctx: Context, opts: BridgeToolsOptions): () 
         exec.signal,
       );
 
+      let cancelSent = false;
       const onAbort = () => {
+        if (cancelSent) return;
+        cancelSent = true;
         void opts.client.cancelSubagent(spawned.id);
       };
       exec.signal.addEventListener('abort', onAbort, { once: true });
+      if (exec.signal.aborted) onAbort();
+
+      const handlePendingPermission = createBridgePermissionHandler({
+        ctx,
+        client: opts.client,
+        cliId: target,
+        remoteRunId: spawned.id,
+        agent: policy.agent,
+        callId: exec.callId,
+        permissionMode: policy.permissionMode,
+        signal: exec.signal,
+      });
 
       try {
+        handlePendingPermission(spawned);
         const settled = await opts.client.waitSubagent(spawned.id, {
           signal: exec.signal,
           timeoutMs,
+          onUpdate: (rec) => {
+            handlePendingPermission(rec);
+          },
         });
+        handlePendingPermission(settled);
 
         return {
           runId: settled.id,
@@ -321,6 +373,7 @@ export function registerBridgeTools(ctx: Context, opts: BridgeToolsOptions): () 
         };
       } finally {
         exec.signal.removeEventListener('abort', onAbort);
+        await handlePendingPermission.dispose();
       }
     },
     presentCall: (args) => ({

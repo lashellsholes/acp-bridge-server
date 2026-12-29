@@ -36,6 +36,7 @@ interface Props {
   serverRuntime: { cliPath: string; nodePath: string };
   onRefresh: () => Promise<void>;
   onTokenChanged: (token: string) => void;
+  onBeforeProviderDeactivate?: (id: string, reason: 'stopped' | 'deleted' | 'disabled') => void;
 }
 
 interface EditorState {
@@ -60,6 +61,9 @@ interface EditorState {
   defaultModel: string;
   systemPrompt: string;
   toolsMode: 'chat-only' | 'coding-agent';
+  temperatureText: string;
+  maxTokensText: string;
+  contextWindowText: string;
 }
 
 function emptyEditor(kind: 'stdio' | 'direct-api', defaultCwd: string): EditorState {
@@ -83,7 +87,22 @@ function emptyEditor(kind: 'stdio' | 'direct-api', defaultCwd: string): EditorSt
     defaultModel: 'deepseek-reasoner',
     systemPrompt: '你是一个严谨、高效的软件工程助手，请使用中文回复。',
     toolsMode: 'coding-agent',
+    temperatureText: '',
+    maxTokensText: '',
+    contextWindowText: '',
   };
+}
+
+function formatArgsText(args: string[]): string {
+  return (args || [])
+    .map((arg) => {
+      if (arg === '') return '""';
+      if (/[\s"']/.test(arg)) {
+        return `"${arg.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+      }
+      return arg;
+    })
+    .join(' ');
 }
 
 function providerToEditor(p: PublicProvider): EditorState {
@@ -100,7 +119,7 @@ function providerToEditor(p: PublicProvider): EditorState {
       defaultCwd: p.defaultCwd || '',
       notes: p.notes || '',
       command: p.command,
-      argsText: (p.args || []).join(' '),
+      argsText: formatArgsText(p.args || []),
       envText: envLines,
     };
   }
@@ -121,6 +140,9 @@ function providerToEditor(p: PublicProvider): EditorState {
     defaultModel: p.defaultModel,
     systemPrompt: p.systemPrompt || '',
     toolsMode: p.toolsMode || 'coding-agent',
+    temperatureText: p.temperature !== undefined ? String(p.temperature) : '',
+    maxTokensText: p.maxTokens !== undefined ? String(p.maxTokens) : '',
+    contextWindowText: p.contextWindow !== undefined ? String(p.contextWindow) : '',
   };
 }
 
@@ -148,10 +170,14 @@ function parseArgsText(text: string): string[] {
     }
   }
   const args: string[] = [];
-  const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
+  const re = /"((?:\\.|[^"\\])*)"|'([^']*)'|(\S+)/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(t)) !== null) {
-    args.push(m[1] ?? m[2] ?? m[3]);
+    if (m[1] !== undefined) {
+      args.push(m[1].replace(/\\(["\\])/g, '$1'));
+    } else {
+      args.push(m[2] ?? m[3]);
+    }
   }
   return args;
 }
@@ -167,6 +193,7 @@ export const SettingsModal: React.FC<Props> = ({
   serverRuntime,
   onRefresh,
   onTokenChanged,
+  onBeforeProviderDeactivate,
 }) => {
   const [tab, setTab] = useState<SettingsTabKey>(initialTab);
   const [editor, setEditor] = useState<EditorState | null>(null);
@@ -186,14 +213,19 @@ export const SettingsModal: React.FC<Props> = ({
   React.useEffect(() => {
     if (open) {
       setTab(initialTab);
+      setErrorMsg('');
+    }
+  }, [open, initialTab]);
+
+  React.useEffect(() => {
+    if (open) {
       setAllowedCwdsText((settings.allowedCwds || []).join('\n'));
       setFavoriteCwdsText((settings.favoriteCwds || []).join('\n'));
       setPermPolicy(settings.permissionPolicy || 'ask');
       setDefaultProvId(settings.defaultProviderId || '');
       setTokenInput(getSavedToken());
-      setErrorMsg('');
     }
-  }, [open, initialTab, settings]);
+  }, [open, settings]);
 
   const sshCmd = useMemo(
     () =>
@@ -227,7 +259,7 @@ export const SettingsModal: React.FC<Props> = ({
         id: candidateId,
         name: String(cfg.name || preset.name),
         command: String(cfg.command || ''),
-        argsText: Array.isArray(cfg.args) ? cfg.args.join(' ') : '',
+        argsText: Array.isArray(cfg.args) ? formatArgsText(cfg.args.map(String)) : '',
         notes: preset.description,
       });
     } else {
@@ -243,6 +275,9 @@ export const SettingsModal: React.FC<Props> = ({
         defaultModel: String(cfg.defaultModel || ''),
         systemPrompt: String(cfg.systemPrompt || ''),
         toolsMode: cfg.toolsMode || 'coding-agent',
+        temperatureText: cfg.temperature !== undefined ? String(cfg.temperature) : '',
+        maxTokensText: cfg.maxTokens !== undefined ? String(cfg.maxTokens) : '',
+        contextWindowText: cfg.contextWindow !== undefined ? String(cfg.contextWindow) : '',
         notes: preset.description,
       });
     }
@@ -254,6 +289,16 @@ export const SettingsModal: React.FC<Props> = ({
     setErrorMsg('');
     setBusyMsg('正在保存服务配置...');
     try {
+      const parseOptionalNum = (raw: string, label: string, integer: boolean): number | null | undefined => {
+        const trimmed = raw.trim();
+        if (!trimmed) return editor.isNew ? undefined : null;
+        const n = Number(trimmed);
+        if (!Number.isFinite(n) || (integer && !Number.isInteger(n))) {
+          throw new Error(`${label} 必须为有效的${integer ? '整数' : '数字'}`);
+        }
+        return n;
+      };
+
       const base = {
         id: editor.id.trim(),
         kind: editor.kind,
@@ -270,24 +315,35 @@ export const SettingsModal: React.FC<Props> = ({
               args: parseArgsText(editor.argsText),
               env: parseEnvLines(editor.envText),
             }
-          : {
-              ...base,
-              apiFormat: editor.apiFormat,
-              baseUrl: editor.baseUrl.trim(),
-              apiKey: editor.apiKey.trim(),
-              apiKeyEnv: editor.apiKeyEnv.trim(),
-              models: editor.modelsText
-                .split(/[\n,]/)
-                .map((s) => s.trim())
-                .filter(Boolean),
-              defaultModel: editor.defaultModel.trim(),
-              systemPrompt: editor.systemPrompt,
-              toolsMode: editor.toolsMode,
-            };
+          : (() => {
+              const temperature = parseOptionalNum(editor.temperatureText, 'Temperature', false);
+              const maxTokens = parseOptionalNum(editor.maxTokensText, 'Max Tokens', true);
+              const contextWindow = parseOptionalNum(editor.contextWindowText, 'Context Window', true);
+              return {
+                ...base,
+                apiFormat: editor.apiFormat,
+                baseUrl: editor.baseUrl.trim(),
+                apiKey: editor.apiKey.trim(),
+                apiKeyEnv: editor.apiKeyEnv.trim(),
+                models: editor.modelsText
+                  .split(/[\n,]/)
+                  .map((s) => s.trim())
+                  .filter(Boolean),
+                defaultModel: editor.defaultModel.trim(),
+                systemPrompt: editor.systemPrompt,
+                toolsMode: editor.toolsMode,
+                ...(temperature !== undefined ? { temperature } : {}),
+                ...(maxTokens !== undefined ? { maxTokens } : {}),
+                ...(contextWindow !== undefined ? { contextWindow } : {}),
+              };
+            })();
 
       if (editor.isNew) {
         await api.createProvider(payload);
       } else {
+        if (!editor.enabled) {
+          onBeforeProviderDeactivate?.(editor.id, 'disabled');
+        }
         await api.updateProvider(editor.id, payload);
       }
       await onRefresh();
@@ -344,6 +400,7 @@ export const SettingsModal: React.FC<Props> = ({
     if (!window.confirm(`确定删除服务“${id}”吗？`)) return;
     setErrorMsg('');
     try {
+      onBeforeProviderDeactivate?.(id, 'deleted');
       await api.deleteProvider(id);
       await onRefresh();
     } catch (err) {
@@ -353,12 +410,16 @@ export const SettingsModal: React.FC<Props> = ({
 
   const handleSaveGeneral = async () => {
     setErrorMsg('');
+    const allowedCwds = allowedCwdsText
+      .split('\n')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (allowedCwds.length === 0) {
+      setErrorMsg('允许访问的工作目录白名单 (allowedCwds) 不能为空，请至少填写一个绝对路径');
+      return;
+    }
     setBusyMsg('正在保存全局设置...');
     try {
-      const allowedCwds = allowedCwdsText
-        .split('\n')
-        .map((s) => s.trim())
-        .filter(Boolean);
       const favoriteCwds = favoriteCwdsText
         .split('\n')
         .map((s) => s.trim())
@@ -417,9 +478,10 @@ export const SettingsModal: React.FC<Props> = ({
             `http://127.0.0.1:${port}`,
             '--provider',
             p.id,
-            '--token',
-            token,
           ],
+          env: {
+            ACP_BRIDGE_TOKEN: token,
+          },
         },
       },
     };
@@ -610,6 +672,7 @@ export const SettingsModal: React.FC<Props> = ({
                         <button
                           className="btn btn-sm"
                           onClick={async () => {
+                            onBeforeProviderDeactivate?.(p.id, 'stopped');
                             await api.stopProvider(p.id);
                             await onRefresh();
                           }}
@@ -877,6 +940,46 @@ export const SettingsModal: React.FC<Props> = ({
                       onChange={(e) => setEditor({ ...editor, systemPrompt: e.target.value })}
                     />
                   </div>
+
+                  <div className="grid-2" style={{ marginBottom: 12 }}>
+                    <div className="field">
+                      <label>Temperature（可选，0–2）</label>
+                      <input
+                        className="input mono"
+                        type="number"
+                        step="0.1"
+                        min="0"
+                        max="2"
+                        value={editor.temperatureText}
+                        placeholder="留空使用模型默认"
+                        onChange={(e) => setEditor({ ...editor, temperatureText: e.target.value })}
+                      />
+                    </div>
+                    <div className="field">
+                      <label>Max Tokens（可选，最大输出长度）</label>
+                      <input
+                        className="input mono"
+                        type="number"
+                        step="256"
+                        min="1"
+                        value={editor.maxTokensText}
+                        placeholder="如 8192，留空默认"
+                        onChange={(e) => setEditor({ ...editor, maxTokensText: e.target.value })}
+                      />
+                    </div>
+                    <div className="field">
+                      <label>Context Window（可选，上下文窗口大小）</label>
+                      <input
+                        className="input mono"
+                        type="number"
+                        step="1024"
+                        min="1024"
+                        value={editor.contextWindowText}
+                        placeholder="如 128000 / 262144，留空默认"
+                        onChange={(e) => setEditor({ ...editor, contextWindowText: e.target.value })}
+                      />
+                    </div>
+                  </div>
                 </>
               )}
 
@@ -965,13 +1068,16 @@ export const SettingsModal: React.FC<Props> = ({
 
               <div className="grid-2">
                 <div className="field">
-                  <label>允许访问的工作目录白名单（每行一个绝对路径）</label>
+                  <label>允许访问的工作目录白名单（必填，每行一个绝对路径）</label>
                   <textarea
                     className="textarea mono"
                     rows={4}
                     value={allowedCwdsText}
                     onChange={(e) => setAllowedCwdsText(e.target.value)}
                   />
+                  <div style={{ fontSize: 11.5, color: 'var(--text-tertiary)', marginTop: 4 }}>
+                    至少保留一个允许访问的工作区目录；清空将被拒绝以保障安全。
+                  </div>
                 </div>
                 <div className="field">
                   <label>常用快捷工作目录（每行一个）</label>

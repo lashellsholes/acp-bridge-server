@@ -33,6 +33,7 @@ declare module '@deepseek-ai/cordis' {
       request(req: {
         readonly agent: unknown;
         readonly toolName: string;
+        readonly callId?: string;
         readonly reason?: string;
         readonly displayReason?: { readonly en: string; readonly [locale: string]: string };
         readonly signal?: AbortSignal;
@@ -154,7 +155,7 @@ declare module '@deepseek-ai/dsh-llm' {
   export interface RequestMessage {
     readonly role: 'system' | 'developer' | 'user' | 'assistant' | 'tool';
     readonly content: readonly ContentBlock[];
-    readonly source?: { readonly kind?: string; [key: string]: unknown };
+    readonly source?: { readonly kind?: string; readonly form?: string; [key: string]: unknown };
   }
 
   export interface GenerateOptions {
@@ -291,6 +292,7 @@ declare module '@deepseek-ai/dsh-tools' {
 
   export interface ToolRunContext {
     readonly signal: AbortSignal;
+    readonly callId?: string;
     readonly agent?: {
       readonly session?: {
         readonly header?: {

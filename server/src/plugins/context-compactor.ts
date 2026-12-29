@@ -2,9 +2,11 @@ import type { Context } from '@deepseek-ai/cordis';
 import { z } from 'zod';
 import { resolveDirectApiKey } from '../config.js';
 import {
+  buildCompactedMessages,
   buildExtractiveSummary,
   DirectSessionContextHandle,
   estimateMessagesTokens,
+  prepareCompactionPlan,
 } from '../cordis/context-service.js';
 import type {
   BridgePluginMeta,
@@ -71,7 +73,9 @@ async function generateLlmSummary(
   handle: DirectSessionContextHandle,
   olderMessages: readonly LlmMessage[],
   focus?: string,
+  signal?: AbortSignal,
 ): Promise<string | null> {
+  if (signal?.aborted) return null;
   const provider = handle.getProvider();
   const apiKey = resolveDirectApiKey(provider);
   const transcript = olderMessages
@@ -96,8 +100,12 @@ async function generateLlmSummary(
     .filter(Boolean)
     .join('\n');
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 25_000);
+  const timeoutCtrl = new AbortController();
+  const timer = setTimeout(() => timeoutCtrl.abort(), 25_000);
+  timer.unref?.();
+  const effectiveSignal = signal
+    ? AbortSignal.any([signal, timeoutCtrl.signal])
+    : timeoutCtrl.signal;
   try {
     let summaryText = '';
     const stream = ctx.llm.stream({
@@ -109,13 +117,15 @@ async function generateLlmSummary(
       tools: [],
       temperature: 0.2,
       maxTokens: 1024,
-      signal: controller.signal,
+      signal: effectiveSignal,
       sessionId: handle.sessionId,
       meta: { purpose: 'compaction' },
     });
     for await (const chunk of stream) {
+      if (effectiveSignal.aborted) return null;
       if (chunk.type === 'text-delta') summaryText += chunk.text;
     }
+    if (effectiveSignal.aborted) return null;
     const clean = summaryText.trim();
     return clean ? `[上下文压缩摘要（模型提炼）]\n${clean}` : null;
   } catch {
@@ -133,20 +143,22 @@ export function apply(ctx: Context, rawConfig?: Partial<ContextCompactorConfig>)
     focus?: string;
     trigger: 'auto' | 'manual';
     keepRecentMessages?: number;
+    signal?: AbortSignal;
   }): Promise<CompactSessionResult> => {
-    const messages = params.handle.getMessages();
-    const beforeMessages = messages.length;
-    const beforeTokens = estimateMessagesTokens(messages);
-    const keepCount = Math.max(
-      2,
-      Math.min(params.keepRecentMessages ?? cfg.keepRecentMessages, beforeMessages - 1),
+    const plan = prepareCompactionPlan(
+      params.handle.getMessages(),
+      params.keepRecentMessages ?? cfg.keepRecentMessages,
     );
+    if (!plan.canCompact) {
+      return plan.result;
+    }
+    const { snapshot, snapshotLen, beforeMessages, beforeTokens, older } = plan;
 
-    if (beforeMessages <= keepCount + 1) {
+    if (params.signal?.aborted) {
       return {
         ok: true,
         compacted: false,
-        reason: '当前会话消息条数较少，暂无需压缩',
+        reason: '压缩已取消',
         beforeMessages,
         afterMessages: beforeMessages,
         beforeTokens,
@@ -155,21 +167,73 @@ export function apply(ctx: Context, rawConfig?: Partial<ContextCompactorConfig>)
       };
     }
 
-    const older = messages.slice(0, beforeMessages - keepCount);
-    const recent = messages.slice(beforeMessages - keepCount);
-
     let summary: string | null = null;
     if (cfg.useLlmSummary) {
-      summary = await generateLlmSummary(ctx, params.handle, older, params.focus);
+      summary = await generateLlmSummary(ctx, params.handle, older, params.focus, params.signal);
+    }
+    if (params.signal?.aborted) {
+      const latest = params.handle.getMessages();
+      const latestTokens = estimateMessagesTokens(latest);
+      return {
+        ok: true,
+        compacted: false,
+        reason: '压缩已取消',
+        beforeMessages,
+        afterMessages: latest.length,
+        beforeTokens,
+        afterTokens: latestTokens,
+        summary: '',
+      };
     }
     if (!summary) {
       summary = buildExtractiveSummary(older, params.focus);
     }
 
+    // Re-read current history after async summary to preserve any concurrently appended messages
+    const latest = params.handle.getMessages();
+    let prefixMatches = latest.length >= snapshotLen;
+    if (prefixMatches) {
+      for (let i = 0; i < snapshotLen; i++) {
+        if (latest[i] !== snapshot[i]) {
+          prefixMatches = false;
+          break;
+        }
+      }
+    }
+    if (!prefixMatches) {
+      const latestTokens = estimateMessagesTokens(latest);
+      return {
+        ok: true,
+        compacted: false,
+        reason: '摘要生成期间会话历史已被其他操作更新，已跳过本次覆盖',
+        beforeMessages,
+        afterMessages: latest.length,
+        beforeTokens,
+        afterTokens: latestTokens,
+        summary: '',
+      };
+    }
+    const appendedDuringSummary = latest.slice(snapshotLen);
+
+    const compactedBase = buildCompactedMessages(plan, summary);
+    const baseAfterTokens = estimateMessagesTokens(compactedBase);
+    if (compactedBase.length >= beforeMessages && baseAfterTokens >= beforeTokens) {
+      const latestTokens = estimateMessagesTokens(latest);
+      return {
+        ok: true,
+        compacted: false,
+        reason: '无需重复压缩已有摘要',
+        beforeMessages,
+        afterMessages: latest.length,
+        beforeTokens,
+        afterTokens: latestTokens,
+        summary: '',
+      };
+    }
+
     const nextMessages: LlmMessage[] = [
-      { role: 'user', content: summary },
-      { role: 'assistant', content: '已加载早期上下文压缩摘要，将继续推进当前任务。' },
-      ...recent,
+      ...compactedBase,
+      ...appendedDuringSummary,
     ];
 
     params.handle.replaceMessages(nextMessages);
@@ -190,29 +254,35 @@ export function apply(ctx: Context, rawConfig?: Partial<ContextCompactorConfig>)
   ctx.context.registerCompactor(performCompact, ctx);
 
   // Automatic compaction check during context/assemble
-  ctx.on('context/assemble', async (req, next) => {
-    const res = await next();
-    if (!cfg.autoCompactEnabled) return res;
-    if (res.messages.length < cfg.minMessagesToCompact) return res;
+  ctx.context.registerContextTransform(
+    'compact',
+    10,
+    async (req, cur) => {
+      if (!cfg.autoCompactEnabled) return cur;
+      if (req.signal?.aborted) return cur;
+      if (cur.messages.length < cfg.minMessagesToCompact) return cur;
 
-    const estimated = estimateMessagesTokens(res.messages, res.systemPrompt, res.tools);
-    const ratio = req.contextWindow > 0 ? estimated / req.contextWindow : 0;
-    if (ratio < cfg.autoCompactThreshold) return res;
+      const estimated = estimateMessagesTokens(cur.messages, cur.systemPrompt, cur.tools);
+      const ratio = req.contextWindow > 0 ? estimated / req.contextWindow : 0;
+      if (ratio < cfg.autoCompactThreshold) return cur;
 
-    const handle = ctx.context.getDirectSession(req.provider.id, req.sessionId);
-    if (!handle) return res;
+      const handle = ctx.context.getDirectSession(req.provider.id, req.sessionId);
+      if (!handle) return cur;
 
-    const compactRes = await ctx.context.compactDirectSession(req.provider.id, req.sessionId, {
-      trigger: 'auto',
-      keepRecentMessages: cfg.keepRecentMessages,
-    });
-    if (!compactRes.compacted) return res;
+      const compactRes = await ctx.context.compactDirectSession(req.provider.id, req.sessionId, {
+        trigger: 'auto',
+        keepRecentMessages: cfg.keepRecentMessages,
+        signal: req.signal,
+      });
+      if (!compactRes.compacted) return cur;
 
-    return {
-      ...res,
-      messages: handle.getMessages(),
-      compacted: true,
-      compactionSummary: compactRes.summary,
-    };
-  });
+      return {
+        ...cur,
+        messages: handle.getMessages(),
+        compacted: true,
+        compactionSummary: compactRes.summary,
+      };
+    },
+    ctx,
+  );
 }

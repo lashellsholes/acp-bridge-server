@@ -1,10 +1,25 @@
-import { exec } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import readline from 'node:readline';
+import { StringDecoder } from 'node:string_decoder';
 import type { Context } from '@deepseek-ai/cordis';
 import { z } from 'zod';
-import { validateAllowedCwd } from '../config.js';
+import {
+  resolveBinary,
+  resolveRealPathWithMissingSuffix,
+  resolveToolTargetPath,
+  sanitizeChildEnv,
+  validateAllowedCwd,
+} from '../config.js';
 import type { BridgePluginMeta, PluginConfigField } from '../cordis/types.js';
+import {
+  buildRipgrepSensitiveGlobs,
+  isPotentiallyUnsafeRegex,
+  isSensitiveSearchPathAsync,
+  isSensitiveSearchPathSync,
+} from '../security-policy.js';
+import { isProcessGroupAlive } from '../transport.js';
 
 export const id = 'builtin:coding-tools';
 export const name = 'builtin:coding-tools';
@@ -62,42 +77,240 @@ export const configFields: PluginConfigField[] = [
 ];
 
 function resolveSafePath(sessionCwd: string, target: string, allowedCwds: string[]): string {
-  const candidate = path.isAbsolute(target) ? target : path.resolve(sessionCwd, target);
-  return validateAllowedCwd(candidate, allowedCwds);
+  const resolved = resolveToolTargetPath(sessionCwd, target);
+  return validateAllowedCwd(resolved, allowedCwds);
 }
 
-function searchInDir(root: string, query: string, maxHits: number): string[] {
-  const hits: string[] = [];
-  let re: RegExp;
-  try {
-    re = new RegExp(query, 'i');
-  } catch {
-    const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    re = new RegExp(escaped, 'i');
-  }
+const MAX_READ_FILE_BYTES = 4 * 1024 * 1024;
+const MAX_SEARCH_FILES = 5000;
+const RG_TIMEOUT_MS = 5000;
 
-  const ignoreDirs = new Set(['node_modules', '.git', 'dist', 'build', '.next', '__pycache__']);
-  const walk = (dir: string, depth: number) => {
-    if (depth > 8 || hits.length >= maxHits) return;
+async function readBoundedRegularTextFile(target: string, signal: AbortSignal): Promise<string> {
+  const st = await fs.promises.stat(target);
+  if (!st.isFile()) {
+    throw new Error(`目标路径不是普通文件，拒绝访问: ${target}`);
+  }
+  if (st.size > MAX_READ_FILE_BYTES) {
+    throw new Error(
+      `文件体积过大 (${st.size} 字节 > ${Math.round(MAX_READ_FILE_BYTES / (1024 * 1024))}MB 上限)，请使用 search_files 或 run_shell 分段查看`,
+    );
+  }
+  return await fs.promises.readFile(target, { encoding: 'utf8', signal });
+}
+
+type RipgrepRunStatus = 'ok' | 'syntax_or_io_error' | 'spawn_error';
+
+async function runRipgrepOnce(
+  rgBin: string,
+  realRoot: string,
+  query: string,
+  maxHits: number,
+  signal: AbortSignal,
+  fixedStrings: boolean,
+): Promise<{ status: RipgrepRunStatus; hits: string[] }> {
+  if (signal.aborted) return { status: 'ok', hits: [] };
+  return await new Promise<{ status: RipgrepRunStatus; hits: string[] }>((resolve) => {
+    const args = [
+      '--no-config',
+      '--no-heading',
+      '--with-filename',
+      '--null',
+      '-n',
+      '-i',
+      '--color',
+      'never',
+      '--max-filesize',
+      '512K',
+      '--max-count',
+      String(maxHits),
+      ...(fixedStrings ? ['--fixed-strings'] : []),
+      ...buildRipgrepSensitiveGlobs(realRoot),
+      '--',
+      query,
+      realRoot,
+    ];
+
+    const child = spawn(rgBin, args, {
+      cwd: realRoot,
+      env: sanitizeChildEnv(process.env),
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+
+    const hits: string[] = [];
+    let settled = false;
+    let reachedCap = false;
+    const rootPrefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
+
+    const finish = (status: RipgrepRunStatus) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
+      resolve({ status, hits });
+    };
+
+    const killChild = () => {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+    };
+
+    const timer = setTimeout(() => {
+      killChild();
+      finish('ok');
+    }, RG_TIMEOUT_MS);
+
+    const onAbort = () => {
+      killChild();
+      finish('ok');
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+
+    if (child.stdout) {
+      const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+      rl.on('line', (line) => {
+        if (!line || hits.length >= maxHits) return;
+        const nulIdx = line.indexOf('\0');
+        if (nulIdx === -1) return;
+        const filePart = line.slice(0, nulIdx);
+        const rest = line.slice(nulIdx + 1);
+        const colonIdx = rest.indexOf(':');
+        if (colonIdx === -1) return;
+        const lineNo = rest.slice(0, colonIdx);
+        const textPart = rest.slice(colonIdx + 1);
+        if (!/^\d+$/.test(lineNo)) return;
+        const matchedFull = path.isAbsolute(filePart)
+          ? filePart
+          : path.resolve(realRoot, filePart);
+        if (isSensitiveSearchPathSync(matchedFull)) {
+          return;
+        }
+        const relFile = filePart.startsWith(rootPrefix)
+          ? filePart.slice(rootPrefix.length)
+          : filePart === realRoot
+            ? path.basename(filePart)
+            : filePart;
+        hits.push(`${relFile}:${lineNo}: ${textPart.trim().slice(0, 180)}`);
+        if (hits.length >= maxHits) {
+          reachedCap = true;
+          rl.close();
+          killChild();
+        }
+      });
+    }
+
+    child.once('error', () => finish('spawn_error'));
+    child.once('close', (code) => {
+      // rg returns 0 (matches), 1 (no matches), 2 (syntax/IO error)
+      if (reachedCap || code === 0 || code === 1 || signal.aborted) {
+        finish('ok');
+      } else if (code === 2) {
+        finish('syntax_or_io_error');
+      } else {
+        finish('spawn_error');
+      }
+    });
+  });
+}
+
+async function searchWithRipgrep(
+  rgBin: string,
+  root: string,
+  query: string,
+  maxHits: number,
+  signal: AbortSignal,
+): Promise<{ ok: boolean; hits: string[] }> {
+  if (signal.aborted) return { ok: true, hits: [] };
+  const realRoot = resolveRealPathWithMissingSuffix(root);
+  const first = await runRipgrepOnce(rgBin, realRoot, query, maxHits, signal, false);
+  if (first.status === 'ok') {
+    return { ok: true, hits: first.hits };
+  }
+  if (first.status === 'syntax_or_io_error') {
+    if (first.hits.length > 0) {
+      return { ok: true, hits: first.hits };
+    }
+    // Never fall back to main-thread JS RegExp when rg exits 2 (e.g. unsupported lookaround):
+    // retry ONCE with rg --fixed-strings literal search.
+    const retry = await runRipgrepOnce(rgBin, realRoot, query, maxHits, signal, true);
+    if (retry.status === 'spawn_error') {
+      return { ok: false, hits: [] };
+    }
+    return { ok: true, hits: retry.hits };
+  }
+  return { ok: false, hits: [] };
+}
+
+async function searchInDirFallback(
+  root: string,
+  query: string,
+  maxHits: number,
+  signal: AbortSignal,
+): Promise<string[]> {
+  const hits: string[] = [];
+  const lowerQuery = query.toLowerCase();
+  let re: RegExp | null = null;
+  if (!isPotentiallyUnsafeRegex(query)) {
+    try {
+      re = new RegExp(query, 'i');
+    } catch {
+      re = null;
+    }
+  }
+  const matchesLine = (line: string): boolean =>
+    re && line.length <= 2048 ? re.test(line) : line.toLowerCase().includes(lowerQuery);
+
+  const ignoreDirs = new Set([
+    'node_modules',
+    '.git',
+    'dist',
+    'build',
+    '.next',
+    '__pycache__',
+    '.ssh',
+  ]);
+  let scannedFiles = 0;
+  const deadlineAt = Date.now() + RG_TIMEOUT_MS;
+
+  const walk = async (dir: string, depth: number): Promise<void> => {
+    if (
+      depth > 8 ||
+      hits.length >= maxHits ||
+      scannedFiles >= MAX_SEARCH_FILES ||
+      signal.aborted ||
+      Date.now() >= deadlineAt
+    ) {
+      return;
+    }
+    if (await isSensitiveSearchPathAsync(dir)) {
+      return;
+    }
     let entries: fs.Dirent[];
     try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
+      entries = await fs.promises.readdir(dir, { withFileTypes: true });
     } catch {
       return;
     }
     for (const ent of entries) {
-      if (hits.length >= maxHits) break;
+      if (hits.length >= maxHits || scannedFiles >= MAX_SEARCH_FILES || signal.aborted) break;
       if (ent.isDirectory()) {
-        if (!ignoreDirs.has(ent.name)) walk(path.join(dir, ent.name), depth + 1);
+        if (!ignoreDirs.has(ent.name)) {
+          await walk(path.join(dir, ent.name), depth + 1);
+        }
       } else if (ent.isFile()) {
         const full = path.join(dir, ent.name);
+        if (await isSensitiveSearchPathAsync(full)) continue;
+        scannedFiles++;
         try {
-          const st = fs.statSync(full);
-          if (st.size > 512 * 1024) continue;
-          const txt = fs.readFileSync(full, 'utf8');
+          const st = await fs.promises.stat(full);
+          if (!st.isFile() || st.size > 512 * 1024) continue;
+          const txt = await fs.promises.readFile(full, 'utf8');
+          if (signal.aborted) break;
           const lines = txt.split('\n');
           for (let i = 0; i < lines.length && hits.length < maxHits; i++) {
-            if (re.test(lines[i])) {
+            if (matchesLine(lines[i])) {
               hits.push(`${path.relative(root, full)}:${i + 1}: ${lines[i].trim().slice(0, 180)}`);
             }
           }
@@ -107,8 +320,23 @@ function searchInDir(root: string, query: string, maxHits: number): string[] {
       }
     }
   };
-  walk(root, 0);
+  await walk(root, 0);
   return hits;
+}
+
+async function searchInDir(
+  root: string,
+  query: string,
+  maxHits: number,
+  signal: AbortSignal,
+): Promise<string[]> {
+  if (!query || signal.aborted) return [];
+  const rgBin = resolveBinary('rg');
+  if (rgBin) {
+    const rgRes = await searchWithRipgrep(rgBin, root, query, maxHits, signal);
+    if (rgRes.ok) return rgRes.hits;
+  }
+  return await searchInDirFallback(root, query, maxHits, signal);
 }
 
 async function execShellTool(
@@ -117,29 +345,144 @@ async function execShellTool(
   timeoutMs: number,
   signal: AbortSignal,
 ): Promise<string> {
+  if (signal.aborted) return '(cancelled)';
+  const maxBytes = 2 * 1024 * 1024;
+  const shellBin = resolveBinary('bash') || resolveBinary('sh') || '/bin/sh';
   return await new Promise<string>((resolve) => {
-    const child = exec(
-      command,
-      { cwd, timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024, shell: '/bin/bash' },
-      (error, stdout, stderr) => {
-        const parts: string[] = [];
-        if (stdout) parts.push(stdout);
-        if (stderr) parts.push(`[stderr]\n${stderr}`);
-        if (error && (error as any).code !== undefined) {
-          parts.push(`[exit code: ${(error as any).code}]`);
+    const child = spawn(shellBin, ['-c', command], {
+      cwd,
+      env: sanitizeChildEnv(process.env),
+      detached: process.platform !== 'win32',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    const stdoutDecoder = new StringDecoder('utf8');
+    const stderrDecoder = new StringDecoder('utf8');
+    let stdout = '';
+    let stderr = '';
+    let totalBytes = 0;
+    let truncated = false;
+    let stdoutTruncated = false;
+    let stderrTruncated = false;
+    let finished = false;
+    let terminated = false;
+    let killEscalationTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const killGroup = (sig: NodeJS.Signals) => {
+      if (process.platform !== 'win32' && child.pid) {
+        try {
+          process.kill(-child.pid, sig);
+          return;
+        } catch (err: any) {
+          if (err?.code === 'ESRCH') {
+            return;
+          }
+          // fallback to direct child kill
         }
-        resolve(parts.join('\n').trim() || '(no output)');
-      },
-    );
-    const onAbort = () => {
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        // ignore
+      }
+      if (child.exitCode === null && child.signalCode === null) {
+        try {
+          child.kill(sig);
+        } catch {
+          // ignore
+        }
       }
     };
+
+    const terminateTree = () => {
+      terminated = true;
+      killGroup('SIGTERM');
+      if (!killEscalationTimer) {
+        killEscalationTimer = setTimeout(() => {
+          killEscalationTimer = null;
+          if (!child.pid || process.platform === 'win32' || isProcessGroupAlive(child.pid)) {
+            killGroup('SIGKILL');
+          }
+        }, 1500);
+        killEscalationTimer.unref?.();
+      }
+    };
+
+    const clearEscalation = (force = false) => {
+      if (!killEscalationTimer) return;
+      if (!force && terminated && child.pid && isProcessGroupAlive(child.pid)) {
+        return;
+      }
+      clearTimeout(killEscalationTimer);
+      killEscalationTimer = null;
+    };
+
+    const finish = (exitCode: number | null, extraNote?: string) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timeoutTimer);
+      signal.removeEventListener('abort', onAbort);
+      if (!stdoutTruncated) stdout += stdoutDecoder.end();
+      if (!stderrTruncated) stderr += stderrDecoder.end();
+      const parts: string[] = [];
+      if (stdout) parts.push(stdout);
+      if (stderr) parts.push(`[stderr]\n${stderr}`);
+      if (truncated) parts.push('[output truncated at 2MB]');
+      if (extraNote) parts.push(extraNote);
+      if (exitCode !== null && exitCode !== 0) {
+        parts.push(`[exit code: ${exitCode}]`);
+      }
+      resolve(parts.join('\n').trim() || '(no output)');
+    };
+
+    const appendChunk = (target: 'stdout' | 'stderr', chunk: Buffer) => {
+      if (totalBytes >= maxBytes) {
+        truncated = true;
+        if (target === 'stdout') stdoutTruncated = true;
+        else stderrTruncated = true;
+        return;
+      }
+      const remain = maxBytes - totalBytes;
+      let slice: Buffer;
+      if (chunk.length > remain) {
+        truncated = true;
+        if (target === 'stdout') stdoutTruncated = true;
+        else stderrTruncated = true;
+        let end = remain;
+        while (end > 0 && (chunk[end] & 0xc0) === 0x80) {
+          end--;
+        }
+        slice = chunk.subarray(0, end);
+        totalBytes = maxBytes;
+      } else {
+        slice = chunk;
+        totalBytes += slice.length;
+      }
+      if (slice.length === 0) return;
+      if (target === 'stdout') stdout += stdoutDecoder.write(slice);
+      else stderr += stderrDecoder.write(slice);
+    };
+
+    child.stdout?.on('data', (c: Buffer) => appendChunk('stdout', c));
+    child.stderr?.on('data', (c: Buffer) => appendChunk('stderr', c));
+
+    const timeoutTimer = setTimeout(() => {
+      terminateTree();
+      finish(null, `[timed out after ${timeoutMs}ms]`);
+    }, timeoutMs);
+
+    const onAbort = () => {
+      terminateTree();
+      finish(null, '[cancelled]');
+    };
     signal.addEventListener('abort', onAbort, { once: true });
-    child.once('exit', () => signal.removeEventListener('abort', onAbort));
+
+    child.once('error', (err) => {
+      clearEscalation(true);
+      finish(null, `[spawn error: ${err.message}]`);
+    });
+    child.once('exit', () => {
+      clearEscalation();
+    });
+    child.once('close', (code) => {
+      clearEscalation();
+      finish(code);
+    });
   });
 }
 
@@ -165,11 +508,15 @@ export function apply(ctx: Context, rawConfig?: Partial<CodingToolsConfig>) {
         },
       },
       async execute(execCtx) {
-        const target = resolveSafePath(execCtx.cwd, String(execCtx.args.path || ''), execCtx.allowedCwds);
-        const raw = fs.readFileSync(target, 'utf8');
+        const resolved = resolveToolTargetPath(execCtx.cwd, String(execCtx.args.path || ''));
+        const target = ctx.get('context')?.isSessionSpillFile(execCtx.sessionId, resolved)
+          ? resolved
+          : validateAllowedCwd(resolved, execCtx.allowedCwds);
+        const raw = await readBoundedRegularTextFile(target, execCtx.signal);
         const lines = raw.split('\n');
         const start = Math.max(1, Number(execCtx.args.start_line || 1));
-        const end = Math.min(lines.length, Number(execCtx.args.end_line || start + 240));
+        // Default to 200 lines (strictly below tool-output-pruner's default 220-line spill threshold)
+        const end = Math.min(lines.length, Number(execCtx.args.end_line || start + 199));
         return lines
           .slice(start - 1, end)
           .map((l, idx) => `${start + idx}: ${l}`)
@@ -197,7 +544,7 @@ export function apply(ctx: Context, rawConfig?: Partial<CodingToolsConfig>) {
       },
       async execute(execCtx) {
         const target = resolveSafePath(execCtx.cwd, String(execCtx.args.path || '.'), execCtx.allowedCwds);
-        const ents = fs.readdirSync(target, { withFileTypes: true });
+        const ents = await fs.promises.readdir(target, { withFileTypes: true });
         return ents
           .slice(0, 200)
           .map((e) => (e.isDirectory() ? `${e.name}/` : e.name))
@@ -226,7 +573,12 @@ export function apply(ctx: Context, rawConfig?: Partial<CodingToolsConfig>) {
       },
       async execute(execCtx) {
         const root = resolveSafePath(execCtx.cwd, String(execCtx.args.path || '.'), execCtx.allowedCwds);
-        const hits = searchInDir(root, String(execCtx.args.query || ''), cfg.maxSearchHits);
+        const hits = await searchInDir(
+          root,
+          String(execCtx.args.query || ''),
+          cfg.maxSearchHits,
+          execCtx.signal,
+        );
         return hits.length ? hits.join('\n') : '(no matches)';
       },
     },
@@ -254,8 +606,8 @@ export function apply(ctx: Context, rawConfig?: Partial<CodingToolsConfig>) {
         async execute(execCtx) {
           const target = resolveSafePath(execCtx.cwd, String(execCtx.args.path || ''), execCtx.allowedCwds);
           const content = String(execCtx.args.content ?? '');
-          fs.mkdirSync(path.dirname(target), { recursive: true });
-          fs.writeFileSync(target, content, 'utf8');
+          await fs.promises.mkdir(path.dirname(target), { recursive: true });
+          await fs.promises.writeFile(target, content, 'utf8');
           return `Wrote ${target} (${content.length} chars)`;
         },
       },
@@ -282,13 +634,14 @@ export function apply(ctx: Context, rawConfig?: Partial<CodingToolsConfig>) {
         },
         async execute(execCtx) {
           const target = resolveSafePath(execCtx.cwd, String(execCtx.args.path || ''), execCtx.allowedCwds);
-          const oldTxt = fs.readFileSync(target, 'utf8');
+          const oldTxt = await readBoundedRegularTextFile(target, execCtx.signal);
           const needle = String(execCtx.args.target ?? '');
           if (!needle || !oldTxt.includes(needle)) {
             throw new Error(`Target snippet not found in ${target}`);
           }
-          const nextTxt = oldTxt.replace(needle, String(execCtx.args.replacement ?? ''));
-          fs.writeFileSync(target, nextTxt, 'utf8');
+          const replacement = String(execCtx.args.replacement ?? '');
+          const nextTxt = oldTxt.replace(needle, () => replacement);
+          await fs.promises.writeFile(target, nextTxt, { encoding: 'utf8', signal: execCtx.signal });
           return `Updated ${target}`;
         },
       },
@@ -314,9 +667,10 @@ export function apply(ctx: Context, rawConfig?: Partial<CodingToolsConfig>) {
           },
         },
         async execute(execCtx) {
+          const safeCwd = validateAllowedCwd(execCtx.cwd, execCtx.allowedCwds);
           return await execShellTool(
             String(execCtx.args.command || ''),
-            execCtx.cwd,
+            safeCwd,
             cfg.shellTimeoutMs,
             execCtx.signal,
           );

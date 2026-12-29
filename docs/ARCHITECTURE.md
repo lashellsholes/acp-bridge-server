@@ -1,6 +1,6 @@
 # `acp-bridge-server` 架构方案（双模：外部 ACP Bridge + 内置直连 API 的 ACP Server）
 
-本文档定义 `acp-bridge-server` 的完整架构：**零 Chrome 插件、纯 HTTP（POST + SSE）、本机 SSH 端口映射直开 `http://127.0.0.1:8787`**，同时支持两种 Provider 形态并统一到同一套标准 ACP v1 协议界面：
+本文档定义 `acp-bridge-server` 的完整架构：**零 Chrome 插件、纯 HTTP（POST + SSE）、本机 SSH 端口映射直开 `http://127.0.0.1:12345`**，同时支持两种 Provider 形态并统一到同一套标准 ACP v1 协议界面：
 
 - **Mode A · 外部 ACP CLI Bridge（`kind: "stdio"`）**：调用 VPS 上已经登录好的 `gemini --acp`、`devin acp`、`codex-acp`、`agent acp`（Cursor）、`dsh --profile acp`、`opencode acp` 或任意自定义 ACP CLI。
 - **Mode B · 内置直连 API 的 ACP Server（`kind: "direct-api"`）**：使用 `@agentclientprotocol/sdk` 的 `AgentSideConnection` 实现标准 ACP v1 Server，**直接请求你配置好的大模型 API 地址**（OpenAI 兼容接口 / Anthropic / Gemini 原生接口），既可直接在 Web UI 里使用，也支持 `--acp-server` 模式以标准 `stdio` 暴露给 Zed / JetBrains 等外部 ACP 客户端。
@@ -11,7 +11,7 @@
 
 1. **一套协议通吃双模**：无论后端是外部 CLI 还是内置直连 API，往上暴露的都是**完全一致的标准 ACP v1 JSON-RPC 2.0 协议**，前端零分支特判。
 2. **浏览器直开、零插件、纯 HTTP（POST + SSE）**：无 WebSocket；上行 `POST /api/providers/:id/rpc`（返回 `202`），下行 `GET /api/providers/:id/events`（SSE + `Last-Event-ID` 断点补帧）。
-3. **VPS 零公网暴露**：只监听 `127.0.0.1:8787`，走 OpenSSH 端口映射，附带 Bearer Token + 严格同源 `Origin` 校验。
+3. **VPS 零公网暴露**：只监听 `127.0.0.1:12345`，走 OpenSSH 端口映射，附带 Bearer Token + 严格同源 `Origin` 校验。
 4. **Web 设置中心全托管**：在浏览器页面内手动增删改任意 `stdio` Provider 或 `direct-api` Provider，持久化到 VPS `~/.config/acp-bridge-server/config.json`，并支持一键「🔌 测试连通性 / ACP 握手」。
 
 ---
@@ -21,12 +21,12 @@
 ```mermaid
 flowchart LR
     subgraph Local["本机"]
-        Tab["Chrome 独立标签页\nhttp://127.0.0.1:8787\n(对话 / 会话 / 审批 / Provider & API 设置中心)"]
-        SSH["SSH 端口映射\nssh -N -L 127.0.0.1:8787:127.0.0.1:8787 user@vps"]
+        Tab["Chrome 独立标签页\nhttp://127.0.0.1:12345\n(对话 / 会话 / 审批 / Provider & API 设置中心)"]
+        SSH["SSH 端口映射\nssh -N -L 127.0.0.1:12345:127.0.0.1:12345 user@vps"]
         Tab <-->|"同源纯 HTTP:\nGET  / (UI)\nCRUD /api/providers & /api/settings\nPOST /api/providers/:id/rpc\nGET  /api/providers/:id/events (SSE)"| SSH
     end
 
-    subgraph VPS["远程 VPS (仅监听 127.0.0.1:8787)"]
+    subgraph VPS["远程 VPS (仅监听 127.0.0.1:12345)"]
         Srv["server/ (Node.js 24 node:http)\n静态托管 + Config 持久化 + Auth + Ring Buffer"]
         Cfg["~/.config/acp-bridge-server/config.json"]
         Srv <--> Cfg
@@ -120,7 +120,7 @@ flowchart LR
   - 内置 `DirectApiAcpServer` 基于官方 `AgentSideConnection` 编写，只依赖一对标准 Web `ReadableStream / WritableStream`：
     - 在 Web 服务内：接内存 `TransformStream`，零子进程开销直接走 HTTP+SSE；
     - 命令行启动 `node server/dist/cli.js --acp-server --provider deepseek-api`：直接接 `process.stdin / process.stdout`，可立刻通过 `"type": "custom"` 配进 **Zed / JetBrains**（支持 Remote SSH 或 `ssh -T` 透传）；
-    - 命令行启动 `node server/dist/cli.js --stdio-proxy --url http://127.0.0.1:8787 --provider <id>`：作为极薄本地 `stdio ↔ HTTP+SSE` 垫片，让本机 Zed 直接复用已映射的 `127.0.0.1:8787` 服务。
+    - 命令行启动 `node server/dist/cli.js --stdio-proxy --url http://127.0.0.1:12345 --provider <id>`：作为极薄本地 `stdio ↔ HTTP+SSE` 垫片，让本机 Zed 直接复用已映射的 `127.0.0.1:12345` 服务。
   - Web 设置页每个 Provider 卡片内置 **「📋 复制 Zed 配置」** 按钮，一键生成可粘进 `~/.config/zed/settings.json` 的 `agent_servers` 片段。
 
 ---
@@ -141,7 +141,7 @@ export interface AcpTransport {
 }
 ```
 
-### 4.2 纯 HTTP 端点（仅监听 `127.0.0.1:8787`）
+### 4.2 纯 HTTP 端点（仅监听 `127.0.0.1:12345`）
 
 除 `GET /`（静态页）与 `GET /api/health` 外，全部 `/api/*` 校验 `Authorization: Bearer <token>` 与同源 `Origin`：
 

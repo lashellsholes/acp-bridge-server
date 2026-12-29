@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import { z } from 'zod';
+import { isPathWithinRoot } from '../config.js';
 import type { BridgePluginMeta, PluginConfigField } from '../cordis/types.js';
 
 export const id = 'builtin:context-assembler';
@@ -15,6 +16,7 @@ export const defaultEnabled = true;
 export const inject = ['context', 'acp'] as const;
 
 const DEFAULT_RULE_FILES = ['AGENTS.md', 'CLAUDE.md', '.acp-rules.md', 'MEMORY.md'];
+const MAX_RULE_FILE_BYTES = 256 * 1024;
 
 export const Config = z.object({
   injectRuntimeFacts: z.boolean().default(true),
@@ -68,23 +70,76 @@ export const configFields: PluginConfigField[] = [
   },
 ];
 
-function loadWorkspaceRules(
+interface CachedWorkspaceRules {
+  signature: string;
+  content: string | null;
+}
+
+async function loadWorkspaceRules(
   cwd: string,
   fileNames: string[],
   maxPerFile: number,
   maxTotal: number,
-): string | null {
+  cache: Map<string, CachedWorkspaceRules>,
+): Promise<string | null> {
   if (!cwd) return null;
+  let realCwd: string;
+  try {
+    realCwd = await fs.promises.realpath(cwd);
+  } catch {
+    return null;
+  }
+
+  const normalizedFiles: Array<{ clean: string; full: string }> = [];
+  for (const rel of fileNames) {
+    const clean = rel.trim();
+    if (
+      !clean ||
+      clean.includes('\0') ||
+      clean.startsWith('~') ||
+      path.isAbsolute(clean) ||
+      clean.split(/[\\/]/).includes('..')
+    ) {
+      continue;
+    }
+    const full = path.resolve(realCwd, clean);
+    if (!isPathWithinRoot(full, realCwd) || full === realCwd) continue;
+    normalizedFiles.push({ clean, full });
+  }
+
+  const fileNamesKey = normalizedFiles.map((f) => f.clean).join('\0');
+  const cacheKey = `${realCwd}\0${fileNamesKey}\0${maxPerFile}\0${maxTotal}`;
+
+  const candidates: Array<{ clean: string; full: string }> = [];
+  const sigParts: string[] = [];
+  for (const entry of normalizedFiles) {
+    try {
+      const lst = await fs.promises.lstat(entry.full);
+      if (lst.isSymbolicLink() || !lst.isFile() || lst.size > MAX_RULE_FILE_BYTES) {
+        sigParts.push(`${entry.clean}:skip`);
+        continue;
+      }
+      sigParts.push(`${entry.clean}:1:${lst.mtimeMs}:${lst.size}`);
+      candidates.push(entry);
+    } catch {
+      sigParts.push(`${entry.clean}:0`);
+    }
+  }
+
+  const signature = sigParts.join('|');
+  const cached = cache.get(cacheKey);
+  if (cached && cached.signature === signature) {
+    return cached.content;
+  }
+
   const blocks: string[] = [];
   let used = 0;
 
-  for (const rel of fileNames) {
-    const clean = rel.trim();
-    if (!clean || clean.includes('..')) continue;
-    const full = path.join(cwd, clean);
+  for (const { clean, full } of candidates) {
     try {
-      if (!fs.existsSync(full) || !fs.statSync(full).isFile()) continue;
-      const raw = fs.readFileSync(full, 'utf8').trim();
+      const realFull = await fs.promises.realpath(full);
+      if (!isPathWithinRoot(realFull, realCwd) || realFull === realCwd) continue;
+      const raw = (await fs.promises.readFile(realFull, 'utf8')).trim();
       if (!raw) continue;
       const remain = maxTotal - used;
       if (remain <= 120) break;
@@ -100,32 +155,71 @@ function loadWorkspaceRules(
     }
   }
 
-  return blocks.length > 0 ? blocks.join('\n\n') : null;
+  const result = blocks.length > 0 ? blocks.join('\n\n') : null;
+  if (cache.size >= 64) {
+    const firstKey = cache.keys().next().value;
+    if (firstKey !== undefined) cache.delete(firstKey);
+  }
+  cache.set(cacheKey, { signature, content: result });
+  return result;
 }
+
+const MAX_BRIDGED_INJECTED = 500;
 
 export function apply(ctx: Context, rawConfig?: Partial<ContextAssemblerConfig>) {
   const cfg = Config.parse(rawConfig ?? {});
-  const bridgedSessionCwds = new Map<string, string>();
   const bridgedInjected = new Set<string>();
+  const rulesCache = new Map<string, CachedWorkspaceRules>();
+
+  const markBridgedInjected = (key: string) => {
+    if (bridgedInjected.has(key)) bridgedInjected.delete(key);
+    bridgedInjected.add(key);
+    while (bridgedInjected.size > MAX_BRIDGED_INJECTED) {
+      const oldest = bridgedInjected.values().next().value;
+      if (oldest === undefined) break;
+      bridgedInjected.delete(oldest);
+    }
+  };
 
   ctx.effect(() => () => {
-    bridgedSessionCwds.clear();
     bridgedInjected.clear();
+    rulesCache.clear();
   }, 'context-assembler.cleanup');
+
+  if (cfg.injectWorkspaceRules) {
+    ctx.context.registerSection(
+      {
+        id: 'workspace-rules',
+        title: '工作区规则与记忆',
+        priority: 10,
+        scope: cfg.applyRulesToBridgedFirstTurn ? 'all' : 'direct-api',
+        resolve(req) {
+          return loadWorkspaceRules(
+            req.cwd,
+            cfg.ruleFiles,
+            cfg.maxCharsPerRuleFile,
+            cfg.maxTotalRuleChars,
+            rulesCache,
+          );
+        },
+      },
+      ctx,
+    );
+  }
 
   if (cfg.injectRuntimeFacts) {
     ctx.context.registerSection(
       {
         id: 'runtime-facts',
         title: '运行时环境事实',
-        priority: 10,
+        priority: 20,
         scope: 'direct-api',
         resolve(req) {
-          const now = new Date().toISOString();
+          const today = new Date().toISOString().slice(0, 10);
           return [
             '[运行时环境]',
             `- 工作区目录：${req.cwd}`,
-            `- 当前时间（UTC）：${now}`,
+            `- 当前日期（UTC）：${today}`,
             req.model ? `- 当前模型：${req.model}` : '',
           ]
             .filter(Boolean)
@@ -136,90 +230,81 @@ export function apply(ctx: Context, rawConfig?: Partial<ContextAssemblerConfig>)
     );
   }
 
-  if (cfg.injectWorkspaceRules) {
-    ctx.context.registerSection(
-      {
-        id: 'workspace-rules',
-        title: '工作区规则与记忆',
-        priority: 20,
-        scope: cfg.applyRulesToBridgedFirstTurn ? 'all' : 'direct-api',
-        resolve(req) {
-          return loadWorkspaceRules(
-            req.cwd,
-            cfg.ruleFiles,
-            cfg.maxCharsPerRuleFile,
-            cfg.maxTotalRuleChars,
-          );
-        },
-      },
-      ctx,
-    );
-  }
-
   // Assemble all registered sections cleanly into Direct-API systemPrompt
-  ctx.on('context/assemble', async (req, next) => {
-    const res = await next();
-    const sections = await ctx.context.resolveSections({
-      providerId: req.provider.id,
-      providerKind: 'direct-api',
-      sessionId: req.sessionId,
-      cwd: req.cwd,
-      model: req.model,
-    });
-    if (sections.length === 0) return res;
+  ctx.context.registerContextTransform(
+    'assemble',
+    10,
+    async (req, cur) => {
+      const sections = await ctx.context.resolveSections({
+        providerId: req.provider.id,
+        providerKind: 'direct-api',
+        sessionId: req.sessionId,
+        cwd: req.cwd,
+        model: req.model,
+      });
+      if (sections.length === 0) return cur;
 
-    const sectionBlock = sections.map((s) => s.content).join('\n\n');
-    const combinedSystem = res.systemPrompt.trim()
-      ? `${res.systemPrompt.trim()}\n\n${sectionBlock}`
-      : sectionBlock;
+      const sectionBlock = sections.map((s) => s.content).join('\n\n');
+      const combinedSystem = cur.systemPrompt.trim()
+        ? `${cur.systemPrompt.trim()}\n\n${sectionBlock}`
+        : sectionBlock;
 
-    return {
-      ...res,
-      systemPrompt: combinedSystem,
-    };
-  });
+      return {
+        ...cur,
+        systemPrompt: combinedSystem,
+      };
+    },
+    ctx,
+  );
 
-  // Track session cwd for bridged stdio providers so optional Mode A first-turn injection works accurately
+  // Optional Mode A first-turn workspace rule injection backed by AcpService's single authoritative session-CWD registry
   ctx.on('acp/rpc-inbound', async (rpc, next) => {
-    if (rpc.providerKind === 'stdio') {
-      const method = rpc.message?.method;
-      if (
-        (method === 'session/new' || method === 'session/load' || method === 'session/resume') &&
-        typeof rpc.message?.params?.cwd === 'string'
-      ) {
-        bridgedSessionCwds.set(rpc.providerId, rpc.message.params.cwd);
-      }
+    const isStdio = rpc.providerKind === 'stdio';
+    const method = isStdio ? rpc.message?.method : undefined;
 
-      if (
-        cfg.applyRulesToBridgedFirstTurn &&
-        method === 'session/prompt' &&
-        Array.isArray(rpc.message?.params?.prompt)
-      ) {
-        const sessionId = String(rpc.message.params.sessionId || '');
-        const key = `${rpc.providerId}:${sessionId}`;
-        if (sessionId && !bridgedInjected.has(key)) {
-          const cwd = bridgedSessionCwds.get(rpc.providerId) || '';
-          const sections = await ctx.context.resolveSections({
-            providerId: rpc.providerId,
-            providerKind: 'stdio',
-            sessionId,
-            cwd,
-          });
-          if (sections.length > 0) {
-            const blocks = rpc.message.params.prompt as Array<Record<string, any>>;
-            const idx = blocks.findIndex((b) => b && b.type === 'text' && typeof b.text === 'string');
-            if (idx >= 0) {
-              const joined = sections.map((s) => s.content).join('\n\n');
-              blocks[idx] = {
-                ...blocks[idx],
-                text: `${joined}\n\n[用户请求]\n${blocks[idx].text}`,
-              };
-              bridgedInjected.add(key);
-            }
+    if (
+      isStdio &&
+      cfg.applyRulesToBridgedFirstTurn &&
+      method === 'session/prompt' &&
+      Array.isArray(rpc.message?.params?.prompt)
+    ) {
+      const sessionId = String(rpc.message.params.sessionId || '');
+      const key = `${rpc.providerId}::${sessionId}`;
+      if (sessionId && !bridgedInjected.has(key)) {
+        const cwd = ctx.acp.getSessionCwd(rpc.providerId, sessionId) || '';
+        const sections = await ctx.context.resolveSections({
+          providerId: rpc.providerId,
+          providerKind: 'stdio',
+          sessionId,
+          cwd,
+        });
+        if (sections.length > 0) {
+          const blocks = rpc.message.params.prompt as Array<Record<string, any>>;
+          const idx = blocks.findIndex((b) => b && b.type === 'text' && typeof b.text === 'string');
+          if (idx >= 0) {
+            const joined = sections.map((s) => s.content).join('\n\n');
+            blocks[idx] = {
+              ...blocks[idx],
+              text: `${joined}\n\n[用户请求]\n${blocks[idx].text}`,
+            };
+            markBridgedInjected(key);
           }
         }
       }
     }
-    return await next();
+
+    const result = await next();
+
+    if (
+      isStdio &&
+      !rpc.cancelled &&
+      method === 'session/close' &&
+      typeof rpc.message?.params?.sessionId === 'string' &&
+      rpc.message.params.sessionId
+    ) {
+      bridgedInjected.delete(`${rpc.providerId}::${rpc.message.params.sessionId}`);
+    }
+
+    return result;
   });
 }

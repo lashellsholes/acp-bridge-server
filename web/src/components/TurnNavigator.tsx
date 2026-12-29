@@ -18,7 +18,7 @@ interface Props {
 
 const MARK_PITCH = 12;
 
-export const TurnNavigator: React.FC<Props> = ({ side, centerX, items, activeTurn, onJump }) => {
+export const TurnNavigator: React.FC<Props> = React.memo(({ side, centerX, items, activeTurn, onJump }) => {
   const [hoveredTurn, setHoveredTurn] = useState<number | null>(null);
   const [scrollState, setScrollState] = useState({ top: 0, fadeTop: false, fadeBottom: false });
   const scrollerRef = useRef<HTMLDivElement | null>(null);
@@ -128,4 +128,4 @@ export const TurnNavigator: React.FC<Props> = ({ side, centerX, items, activeTur
       )}
     </nav>
   );
-};
+});

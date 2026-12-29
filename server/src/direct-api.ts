@@ -20,6 +20,7 @@ import {
   PROTOCOL_VERSION,
   PromptRequest,
   PromptResponse,
+  RequestError,
   ResumeSessionRequest,
   ResumeSessionResponse,
   SessionConfigOption,
@@ -28,15 +29,27 @@ import {
   ndJsonStream,
 } from '@agentclientprotocol/sdk';
 import { Context } from '@deepseek-ai/cordis';
-import { resolveDirectApiKey, validateAllowedCwd } from './config.js';
-import { AcpService } from './cordis/acp-service.js';
+import {
+  resolveDirectApiKey,
+  resolveRealPathWithMissingSuffix,
+  validateAllowedCwd,
+} from './config.js';
+import {
+  AcpService,
+  classifyPermissionOption,
+  isPermissionRequestMutating,
+} from './cordis/acp-service.js';
 import { ContextService } from './cordis/context-service.js';
 import { LlmService } from './cordis/llm-service.js';
+import { loadPersistedBuiltinPluginSettings } from './cordis/plugin-host.js';
 import { ToolsService } from './cordis/tools-service.js';
-import type { LlmMessage, LlmToolCall, LlmUsage } from './cordis/types.js';
+import type { LlmMessage, LlmToolCall } from './cordis/types.js';
+import { runDirectAgentLoop } from './direct-agent-loop.js';
+import { DomainError, conflict, notFound } from './errors.js';
 import * as codingToolsPlugin from './plugins/coding-tools.js';
 import * as contextAssemblerPlugin from './plugins/context-assembler.js';
 import * as contextCompactorPlugin from './plugins/context-compactor.js';
+import * as permissionGuardPlugin from './plugins/permission-guard.js';
 import * as toolOutputPrunerPlugin from './plugins/tool-output-pruner.js';
 import { AcpTransport } from './transport.js';
 import { DiagEvent, DirectApiProvider } from './types.js';
@@ -50,6 +63,7 @@ interface DirectSession {
   updatedAt: string;
   messages: LlmMessage[];
   activeAbort: AbortController | null;
+  sessionAbort: AbortController;
 }
 
 function extractPromptText(prompt: PromptRequest['prompt']): string {
@@ -91,28 +105,76 @@ function buildConfigOptions(provider: DirectApiProvider, sess: DirectSession): S
   ];
 }
 
-function createStandaloneDirectContext(): Context {
+export async function createStandaloneDirectContext(opts?: {
+  spillsDir?: string;
+  pluginsConfigPath?: string;
+  loadPersistedPlugins?: boolean;
+}): Promise<Context> {
   const ctx = new Context();
-  ctx.plugin(AcpService);
-  ctx.plugin(LlmService);
-  ctx.plugin(ToolsService);
-  ctx.plugin({
+  await ctx.plugin(AcpService);
+  await ctx.plugin(LlmService);
+  await ctx.plugin(ToolsService);
+  await ctx.plugin({
     name: 'context-service',
     inject: ['acp', 'llm'],
     apply(subCtx) {
-      new ContextService(subCtx);
+      new ContextService(subCtx, { spillsDir: opts?.spillsDir });
     },
   });
-  ctx.plugin(codingToolsPlugin);
-  ctx.plugin(contextAssemblerPlugin);
-  ctx.plugin(toolOutputPrunerPlugin);
-  ctx.plugin(contextCompactorPlugin);
+  const shouldLoadPersisted = opts?.loadPersistedPlugins ?? Boolean(opts?.pluginsConfigPath);
+  const persisted = shouldLoadPersisted
+    ? loadPersistedBuiltinPluginSettings(opts?.pluginsConfigPath)
+    : {};
+  const builtins = [
+    codingToolsPlugin,
+    permissionGuardPlugin,
+    contextAssemblerPlugin,
+    toolOutputPrunerPlugin,
+    contextCompactorPlugin,
+  ] as const;
+  for (const mod of builtins) {
+    const saved = persisted[mod.id];
+    const enabled = saved ? saved.enabled : mod.defaultEnabled;
+    if (!enabled) continue;
+    try {
+      const parsedCfg = mod.Config ? mod.Config.parse(saved?.config ?? {}) : (saved?.config ?? {});
+      await ctx.plugin(mod as any, parsedCfg);
+    } catch {
+      await ctx.plugin(mod as any, {});
+    }
+  }
   return ctx;
+}
+
+const MAX_DIRECT_SESSIONS = 64;
+
+function toAcpRequestError(err: unknown): never {
+  if (err instanceof RequestError) {
+    throw err;
+  }
+  if (err instanceof DomainError) {
+    if (err.statusCode === 400) {
+      throw RequestError.invalidParams({ details: err.message }, err.message);
+    }
+    if (err.statusCode === 404) {
+      throw RequestError.resourceNotFound(err.message);
+    }
+    if (err.statusCode === 403) {
+      throw new RequestError(-32003, err.message, { code: err.code, details: err.message });
+    }
+    if (err.statusCode === 409) {
+      throw new RequestError(-32009, err.message, { code: err.code, details: err.message });
+    }
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  throw RequestError.internalError({ details: msg }, msg);
 }
 
 export class DirectApiAgent implements Agent {
   private readonly sessions = new Map<string, DirectSession>();
-  private readonly ctx: Context;
+  private ctx?: Context;
+  private readonly ctxReady: Promise<Context>;
+  private readonly ownsContext: boolean;
 
   constructor(
     private readonly conn: AgentSideConnection,
@@ -121,7 +183,63 @@ export class DirectApiAgent implements Agent {
     private readonly emitDiag?: (stream: 'stderr' | 'lifecycle', text: string) => void,
     cordisCtx?: Context,
   ) {
-    this.ctx = cordisCtx ?? createStandaloneDirectContext();
+    if (cordisCtx) {
+      this.ctx = cordisCtx;
+      this.ownsContext = false;
+      this.ctxReady = Promise.resolve(cordisCtx);
+    } else {
+      this.ownsContext = true;
+      this.ctxReady = createStandaloneDirectContext().then((c) => {
+        this.ctx = c;
+        return c;
+      });
+    }
+  }
+
+  private async ensureContext(): Promise<Context> {
+    return this.ctx ?? (await this.ctxReady);
+  }
+
+  private evictOldestIdleSessionIfNeeded(ctx: Context, providerId: string): void {
+    while (this.sessions.size >= MAX_DIRECT_SESSIONS) {
+      let oldest: DirectSession | null = null;
+      for (const s of this.sessions.values()) {
+        if (s.activeAbort) continue;
+        if (!oldest || s.updatedAt < oldest.updatedAt) {
+          oldest = s;
+        }
+      }
+      if (!oldest) break;
+      oldest.sessionAbort.abort();
+      ctx.context?.unregisterDirectSession(providerId, oldest.id);
+      this.sessions.delete(oldest.id);
+    }
+  }
+
+  async dispose(): Promise<void> {
+    const providerId = this.getProvider().id;
+    let ctx = this.ctx;
+    if (!ctx && this.ownsContext) {
+      try {
+        ctx = await this.ctxReady;
+      } catch {
+        ctx = undefined;
+      }
+    }
+    for (const sess of this.sessions.values()) {
+      sess.activeAbort?.abort();
+      sess.activeAbort = null;
+      sess.sessionAbort.abort();
+      ctx?.context?.unregisterDirectSession(providerId, sess.id);
+    }
+    this.sessions.clear();
+    if (this.ownsContext && ctx) {
+      try {
+        await ctx.fiber.dispose();
+      } catch {
+        // ignore standalone context dispose errors
+      }
+    }
   }
 
   async initialize(_params: InitializeRequest): Promise<InitializeResponse> {
@@ -155,8 +273,15 @@ export class DirectApiAgent implements Agent {
   }
 
   async newSession(params: NewSessionRequest): Promise<NewSessionResponse> {
+    const ctx = await this.ensureContext();
     const p = this.getProvider();
-    const cwd = validateAllowedCwd(params.cwd || p.defaultCwd || process.cwd(), this.getAllowedCwds());
+    let cwd: string;
+    try {
+      cwd = validateAllowedCwd(params.cwd || p.defaultCwd || process.cwd(), this.getAllowedCwds());
+    } catch (err) {
+      throw toAcpRequestError(err);
+    }
+    this.evictOldestIdleSessionIfNeeded(ctx, p.id);
     const id = 'sess_' + crypto.randomBytes(6).toString('hex');
     const sess: DirectSession = {
       id,
@@ -167,15 +292,17 @@ export class DirectApiAgent implements Agent {
       updatedAt: new Date().toISOString(),
       messages: [],
       activeAbort: null,
+      sessionAbort: new AbortController(),
     };
     this.sessions.set(id, sess);
-    this.ctx.context?.registerDirectSession({
+    ctx.context?.registerDirectSession({
       providerId: p.id,
       sessionId: id,
       getProvider: () => this.getProvider(),
       getModel: () => sess.model,
       getCwd: () => sess.cwd,
       getMessages: () => sess.messages,
+      isBusy: () => Boolean(sess.activeAbort),
       replaceMessages: (next) => {
         sess.messages = next;
         sess.updatedAt = new Date().toISOString();
@@ -208,8 +335,24 @@ export class DirectApiAgent implements Agent {
   }
 
   async listSessions(params: ListSessionsRequest): Promise<ListSessionsResponse> {
+    let filterCwd: string | null = null;
+    if (typeof params.cwd === 'string' && params.cwd.trim()) {
+      try {
+        filterCwd = resolveRealPathWithMissingSuffix(params.cwd);
+      } catch (err) {
+        if (err instanceof DomainError) throw toAcpRequestError(err);
+        return { sessions: [] };
+      }
+    }
     const items = Array.from(this.sessions.values())
-      .filter((s) => !params.cwd || s.cwd === params.cwd)
+      .filter((s) => {
+        if (!filterCwd) return true;
+        try {
+          return resolveRealPathWithMissingSuffix(s.cwd) === filterCwd;
+        } catch {
+          return s.cwd === filterCwd;
+        }
+      })
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
       .map((s) => ({
         sessionId: s.id,
@@ -222,7 +365,15 @@ export class DirectApiAgent implements Agent {
 
   async loadSession(params: LoadSessionRequest): Promise<LoadSessionResponse> {
     const sess = this.sessions.get(params.sessionId);
-    if (!sess) throw new Error(`Session not found: ${params.sessionId}`);
+    if (!sess) throw toAcpRequestError(notFound(`Session not found: ${params.sessionId}`));
+    try {
+      if (typeof params.cwd === 'string' && params.cwd.trim()) {
+        validateAllowedCwd(params.cwd, this.getAllowedCwds());
+      }
+      validateAllowedCwd(sess.cwd, this.getAllowedCwds());
+    } catch (err) {
+      throw toAcpRequestError(err);
+    }
     for (const msg of sess.messages) {
       if (msg.role === 'user') {
         await this.conn.sessionUpdate({
@@ -241,7 +392,15 @@ export class DirectApiAgent implements Agent {
 
   async resumeSession(params: ResumeSessionRequest): Promise<ResumeSessionResponse> {
     const sess = this.sessions.get(params.sessionId);
-    if (!sess) throw new Error(`Session not found: ${params.sessionId}`);
+    if (!sess) throw toAcpRequestError(notFound(`Session not found: ${params.sessionId}`));
+    try {
+      if (typeof params.cwd === 'string' && params.cwd.trim()) {
+        validateAllowedCwd(params.cwd, this.getAllowedCwds());
+      }
+      validateAllowedCwd(sess.cwd, this.getAllowedCwds());
+    } catch (err) {
+      throw toAcpRequestError(err);
+    }
     return { configOptions: buildConfigOptions(this.getProvider(), sess) };
   }
 
@@ -249,7 +408,9 @@ export class DirectApiAgent implements Agent {
     const sess = this.sessions.get(params.sessionId);
     if (sess) {
       sess.activeAbort?.abort();
-      this.ctx.context?.unregisterDirectSession(this.getProvider().id, sess.id);
+      sess.sessionAbort.abort();
+      const ctx = this.ctx ?? (await this.ctxReady);
+      ctx.context?.unregisterDirectSession(this.getProvider().id, sess.id);
       this.sessions.delete(params.sessionId);
     }
     return {};
@@ -257,7 +418,7 @@ export class DirectApiAgent implements Agent {
 
   async setSessionConfigOption(params: SetSessionConfigOptionRequest): Promise<SetSessionConfigOptionResponse> {
     const sess = this.sessions.get(params.sessionId);
-    if (!sess) throw new Error(`Session not found: ${params.sessionId}`);
+    if (!sess) throw toAcpRequestError(notFound(`Session not found: ${params.sessionId}`));
     const p = this.getProvider();
     if (params.configId === 'model' && typeof params.value === 'string') {
       sess.model = params.value;
@@ -281,21 +442,33 @@ export class DirectApiAgent implements Agent {
 
   async prompt(params: PromptRequest): Promise<PromptResponse> {
     const sess = this.sessions.get(params.sessionId);
-    if (!sess) throw new Error(`Session not found: ${params.sessionId}`);
-    if (sess.activeAbort) throw new Error('该会话已有正在进行的请求，请等待完成或先取消');
+    if (!sess) throw toAcpRequestError(notFound(`Session not found: ${params.sessionId}`));
+    if (sess.activeAbort) {
+      throw toAcpRequestError(conflict('该会话已有正在进行的请求，请等待完成或先取消'));
+    }
 
     const userText = extractPromptText(params.prompt).trim();
     if (!userText) return { stopReason: 'end_turn' };
+
+    // Synchronously claim activeAbort BEFORE any await (F-20)
+    const abort = new AbortController();
+    sess.activeAbort = abort;
 
     // Built-in /compact slash command for Direct-API sessions
     if (/^\/compact(?:\s+([\s\S]*))?$/i.test(userText)) {
       const p = this.getProvider();
       const focus = userText.replace(/^\/compact\s*/i, '').trim() || undefined;
       try {
-        const res = await this.ctx.context.compactDirectSession(p.id, sess.id, {
+        const ctx = await this.ensureContext();
+        const res = await ctx.context.compactDirectSession(p.id, sess.id, {
           focus,
           trigger: 'manual',
+          skipBusyCheck: true,
+          signal: abort.signal,
         });
+        if (abort.signal.aborted) {
+          return { stopReason: 'cancelled' };
+        }
         const reply = res.compacted
           ? `✅ 已完成上下文压缩：消息从 ${res.beforeMessages} 条精简为 ${res.afterMessages} 条，估算 Token 从 ~${res.beforeTokens} 降至 ~${res.afterTokens}。\n\n${res.summary}`
           : `ℹ️ ${res.reason || '当前会话消息较少，暂无需压缩。'}`;
@@ -304,163 +477,132 @@ export class DirectApiAgent implements Agent {
           update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: reply } },
         });
       } catch (err) {
+        if (abort.signal.aborted) {
+          return { stopReason: 'cancelled' };
+        }
         const msg = err instanceof Error ? err.message : String(err);
         await this.conn.sessionUpdate({
           sessionId: sess.id,
           update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `压缩失败：${msg}` } },
         });
+      } finally {
+        if (sess.activeAbort === abort) {
+          sess.activeAbort = null;
+        }
+        sess.updatedAt = new Date().toISOString();
       }
       return { stopReason: 'end_turn' };
     }
 
-    if (sess.messages.length === 0) {
-      sess.title = userText.slice(0, 42);
-      await this.conn.sessionUpdate({
-        sessionId: sess.id,
-        update: { sessionUpdate: 'session_info_update', title: sess.title, updatedAt: new Date().toISOString() },
-      });
-    }
-
-    sess.messages.push({ role: 'user', content: userText });
-    sess.updatedAt = new Date().toISOString();
-
-    const abort = new AbortController();
-    sess.activeAbort = abort;
-
     try {
+      const ctx = await this.ensureContext();
+      if (sess.messages.length === 0) {
+        sess.title = userText.slice(0, 42);
+        await this.conn.sessionUpdate({
+          sessionId: sess.id,
+          update: { sessionUpdate: 'session_info_update', title: sess.title, updatedAt: new Date().toISOString() },
+        });
+      }
+      if (abort.signal.aborted) return { stopReason: 'cancelled' };
+
+      sess.messages.push({ role: 'user', content: userText });
+      sess.updatedAt = new Date().toISOString();
+
       const p = this.getProvider();
       const apiKey = resolveDirectApiKey(p);
       const maxSteps = sess.toolsMode === 'coding-agent' ? 12 : 1;
 
-      for (let step = 0; step < maxSteps; step++) {
-        if (abort.signal.aborted) return { stopReason: 'cancelled' };
-
-        const contextWindow = this.ctx.llm.getContextWindow(sess.model, p.contextWindow);
-        const availableTools =
-          sess.toolsMode === 'coding-agent' ? this.ctx.tools.listDefinitions() : [];
-
-        // Allow Phase 2 context plugins to assemble system prompt, prune/compact history, or adjust tools
-        const assembled = await this.ctx.waterfall(
-          'context/assemble',
-          {
-            provider: p,
-            sessionId: sess.id,
-            cwd: sess.cwd,
-            model: sess.model,
-            toolsMode: sess.toolsMode,
-            systemPrompt: p.systemPrompt || '',
-            messages: sess.messages,
-            tools: availableTools,
-            contextWindow,
-            step,
-          },
-          async () => ({
-            systemPrompt: p.systemPrompt || '',
-            messages: sess.messages,
-            tools: availableTools,
-          }),
-        );
-
-        let assistantText = '';
-        const toolCalls: LlmToolCall[] = [];
-        let usage: LlmUsage | undefined;
-
-        const stream = this.ctx.llm.stream({
+      const loopRes = await runDirectAgentLoop(
+        ctx,
+        {
           provider: p,
           apiKey,
-          model: sess.model,
-          systemPrompt: assembled.systemPrompt,
-          messages: assembled.messages,
-          tools: assembled.tools,
-          temperature: p.temperature,
-          maxTokens: p.maxTokens,
-          signal: abort.signal,
           sessionId: sess.id,
-        });
-
-        for await (const chunk of stream) {
-          if (abort.signal.aborted) return { stopReason: 'cancelled' };
-          if (chunk.type === 'thought-delta') {
+          cwd: sess.cwd,
+          model: sess.model,
+          toolsMode: sess.toolsMode,
+          systemPrompt: p.systemPrompt || '',
+          getMessages: () => sess.messages,
+          maxSteps,
+          signal: abort.signal,
+        },
+        {
+          onThoughtDelta: async (text) => {
             await this.conn.sessionUpdate({
               sessionId: sess.id,
-              update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: chunk.text } },
+              update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text } },
             });
-          } else if (chunk.type === 'text-delta') {
-            assistantText += chunk.text;
+          },
+          onTextDelta: async (text) => {
             await this.conn.sessionUpdate({
               sessionId: sess.id,
-              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: chunk.text } },
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } },
             });
-          } else if (chunk.type === 'tool-call') {
-            toolCalls.push(chunk.toolCall);
-          } else if (chunk.type === 'usage') {
-            usage = chunk.usage;
-          }
-        }
+          },
+          onStepUsage: async (stepUsage, _cumulativeUsage, contextWindow) => {
+            if (stepUsage.totalTokens || stepUsage.inputTokens) {
+              const used =
+                stepUsage.totalTokens ?? ((stepUsage.inputTokens || 0) + (stepUsage.outputTokens || 0));
+              await this.conn.sessionUpdate({
+                sessionId: sess.id,
+                update: { sessionUpdate: 'usage_update', used, size: contextWindow },
+              });
+            }
+          },
+          onDisallowedTool: async (tc, parsedArgs, reason) => {
+            const title = `${tc.name}(${Object.values(parsedArgs).map((v) => String(v).slice(0, 60)).join(', ')})`;
+            await this.conn.sessionUpdate({
+              sessionId: sess.id,
+              update: {
+                sessionUpdate: 'tool_call',
+                toolCallId: tc.id,
+                name: tc.name,
+                title,
+                kind: ctx.tools.get(tc.name)?.definition.kind ?? 'other',
+                status: 'failed',
+                rawInput: parsedArgs,
+              },
+            });
+            await this.conn.sessionUpdate({
+              sessionId: sess.id,
+              update: {
+                sessionUpdate: 'tool_call_update',
+                toolCallId: tc.id,
+                status: 'failed',
+                rawOutput: { error: reason },
+              },
+            });
+            return `Error: ${reason}`;
+          },
+          executeTool: (tc, parsedArgs) =>
+            this.executeToolWithPermission(ctx, p.id, sess, tc, parsedArgs, abort.signal),
+        },
+      );
 
-        if (abort.signal.aborted) return { stopReason: 'cancelled' };
-
-        if (usage && (usage.totalTokens || usage.inputTokens)) {
-          const used = usage.totalTokens ?? ((usage.inputTokens || 0) + (usage.outputTokens || 0));
-          await this.conn.sessionUpdate({
-            sessionId: sess.id,
-            update: { sessionUpdate: 'usage_update', used, size: contextWindow },
-          });
-        }
-
-        if (toolCalls.length === 0 || sess.toolsMode !== 'coding-agent') {
-          sess.messages.push({ role: 'assistant', content: assistantText });
-          sess.updatedAt = new Date().toISOString();
-          return { stopReason: 'end_turn' };
-        }
-
-        sess.messages.push({
-          role: 'assistant',
-          content: assistantText || '',
-          tool_calls: toolCalls.map((tc) => ({
-            id: tc.id,
-            type: 'function',
-            function: { name: tc.name, arguments: tc.arguments },
-          })),
-        });
-
-        for (const tc of toolCalls) {
-          if (abort.signal.aborted) return { stopReason: 'cancelled' };
-          const output = await this.executeToolWithPermission(p.id, sess, tc, abort.signal);
-          sess.messages.push({
-            role: 'tool',
-            tool_call_id: tc.id,
-            content: output,
-          });
-        }
-      }
-
-      return { stopReason: 'max_turn_requests' };
+      return { stopReason: loopRes.stopReason };
     } catch (err) {
       if (abort.signal.aborted) return { stopReason: 'cancelled' };
       const msg = err instanceof Error ? err.message : String(err);
       this.emitDiag?.('stderr', `[direct-api error] ${msg}`);
-      throw err;
+      throw toAcpRequestError(err);
     } finally {
-      sess.activeAbort = null;
+      if (sess.activeAbort === abort) {
+        sess.activeAbort = null;
+      }
       sess.updatedAt = new Date().toISOString();
     }
   }
 
   private async executeToolWithPermission(
+    ctx: Context,
     providerId: string,
     sess: DirectSession,
     tc: LlmToolCall,
+    parsedArgs: Record<string, unknown>,
     signal: AbortSignal,
   ): Promise<string> {
-    const registered = this.ctx.tools.get(tc.name);
+    const registered = ctx.tools.get(tc.name);
     const def = registered?.definition;
-    let parsedArgs: Record<string, unknown> = {};
-    try {
-      parsedArgs = JSON.parse(tc.arguments || '{}');
-    } catch {
-      parsedArgs = { raw: tc.arguments };
-    }
 
     const title = `${tc.name}(${Object.values(parsedArgs).map((v) => String(v).slice(0, 60)).join(', ')})`;
     await this.conn.sessionUpdate({
@@ -468,6 +610,7 @@ export class DirectApiAgent implements Agent {
       update: {
         sessionUpdate: 'tool_call',
         toolCallId: tc.id,
+        name: tc.name,
         title,
         kind: def?.kind ?? 'other',
         status: def?.mutating ? 'pending' : 'in_progress',
@@ -480,10 +623,12 @@ export class DirectApiAgent implements Agent {
         { optionId: 'allow_once', name: '允许本次', kind: 'allow_once' as const },
         { optionId: 'reject_once', name: '拒绝本次', kind: 'reject_once' as const },
       ];
-      const decision = await this.ctx.acp.evaluatePermission(
+      const decision = await ctx.acp.evaluatePermission(
         {
           providerId,
           sessionId: sess.id,
+          cwd: sess.cwd,
+          allowedCwds: this.getAllowedCwds(),
           toolCallId: tc.id,
           toolName: tc.name,
           title,
@@ -493,22 +638,48 @@ export class DirectApiAgent implements Agent {
           options,
         },
         async () => {
-          const perm = await this.conn.requestPermission({
-            sessionId: sess.id,
-            toolCall: {
-              toolCallId: tc.id,
-              title,
-              kind: def.kind,
-              status: 'pending',
-              rawInput: parsedArgs,
-            },
-            options,
+          if (signal.aborted) {
+            return { outcome: 'reject' as const, reason: 'Cancelled by user' };
+          }
+          let onAbort: (() => void) | undefined;
+          const abortPromise = new Promise<{ outcome: 'reject'; reason: string }>((resolve) => {
+            onAbort = () => resolve({ outcome: 'reject', reason: 'Cancelled by user' });
+            signal.addEventListener('abort', onAbort, { once: true });
           });
-          const approved =
-            perm.outcome.outcome === 'selected' && perm.outcome.optionId.startsWith('allow');
-          return approved
-            ? { outcome: 'allow', optionId: perm.outcome.outcome === 'selected' ? perm.outcome.optionId : 'allow_once' }
-            : { outcome: 'reject', reason: 'User rejected permission' };
+          const permPromise = this.conn
+            .requestPermission({
+              sessionId: sess.id,
+              toolCall: {
+                toolCallId: tc.id,
+                name: tc.name,
+                title,
+                kind: def.kind,
+                status: 'pending',
+                rawInput: parsedArgs,
+              },
+              options,
+            })
+            .then((perm) => {
+              if (perm.outcome.outcome !== 'selected') {
+                return { outcome: 'reject' as const, reason: 'User rejected permission' };
+              }
+              const selectedId = perm.outcome.optionId;
+              const matched = options.find((o) => o.optionId === selectedId);
+              const cls = classifyPermissionOption(matched ?? { optionId: selectedId });
+              const approved = cls === 'allow_once' || cls === 'allow_always';
+              return approved
+                ? {
+                    outcome: 'allow' as const,
+                    optionId: selectedId,
+                  }
+                : { outcome: 'reject' as const, reason: 'User rejected permission' };
+            });
+          permPromise.catch(() => {});
+          try {
+            return await Promise.race([permPromise, abortPromise]);
+          } finally {
+            if (onAbort) signal.removeEventListener('abort', onAbort);
+          }
         },
       );
 
@@ -532,7 +703,7 @@ export class DirectApiAgent implements Agent {
       });
     }
 
-    const execResult = await this.ctx.tools.execute({
+    const execResult = await ctx.tools.execute({
       providerId,
       sessionId: sess.id,
       cwd: sess.cwd,
@@ -542,6 +713,114 @@ export class DirectApiAgent implements Agent {
       args: parsedArgs,
       signal,
       meta: {},
+      requestPermission: async (permReq) => {
+        const abortSignals: AbortSignal[] = [signal, sess.sessionAbort.signal];
+        if (permReq.signal) abortSignals.push(permReq.signal);
+        if (abortSignals.some((s) => s.aborted) || !this.sessions.has(sess.id)) {
+          return { outcome: 'cancel' as const };
+        }
+        const normalizeOptionKind = (
+          opt: { optionId: string; kind?: string },
+        ): 'allow_once' | 'allow_always' | 'reject_once' | 'reject_always' => {
+          const cls = classifyPermissionOption(opt);
+          if (
+            cls === 'allow_once' ||
+            cls === 'allow_always' ||
+            cls === 'reject_once' ||
+            cls === 'reject_always'
+          ) {
+            return cls;
+          }
+          return 'reject_once';
+        };
+        const allowedToolKinds = new Set([
+          'read',
+          'edit',
+          'delete',
+          'move',
+          'search',
+          'execute',
+          'think',
+          'fetch',
+          'switch_mode',
+          'other',
+        ]);
+        const effectiveMutating =
+          permReq.mutating === true ||
+          isPermissionRequestMutating(permReq.kind, permReq.rawInput, permReq.toolName);
+        const rawLowerToolKind = (permReq.kind || 'other').trim().toLowerCase();
+        const lowerToolKind =
+          effectiveMutating &&
+          (!rawLowerToolKind ||
+            rawLowerToolKind === 'read' ||
+            rawLowerToolKind === 'search' ||
+            rawLowerToolKind === 'think')
+            ? 'execute'
+            : rawLowerToolKind;
+        const safeToolKind = (allowedToolKinds.has(lowerToolKind) ? lowerToolKind : 'other') as
+          | 'read'
+          | 'edit'
+          | 'delete'
+          | 'move'
+          | 'search'
+          | 'execute'
+          | 'think'
+          | 'fetch'
+          | 'switch_mode'
+          | 'other';
+        const opts =
+          permReq.options && permReq.options.length > 0
+            ? permReq.options.map((o) => ({
+                optionId: o.optionId,
+                name: o.name,
+                kind: normalizeOptionKind(o),
+              }))
+            : [
+                { optionId: 'allow_once', name: '允许本次', kind: 'allow_once' as const },
+                { optionId: 'reject_once', name: '拒绝本次', kind: 'reject_once' as const },
+              ];
+        let onAbort: (() => void) | undefined;
+        const abortPromise = new Promise<{ outcome: 'cancel' }>((resolve) => {
+          onAbort = () => resolve({ outcome: 'cancel' });
+          for (const s of abortSignals) s.addEventListener('abort', onAbort, { once: true });
+        });
+        const permPromise = this.conn
+          .requestPermission({
+            sessionId: sess.id,
+            toolCall: {
+              toolCallId: permReq.toolCallId,
+              ...(permReq.toolName ? { name: permReq.toolName } : {}),
+              title: permReq.title,
+              kind: safeToolKind,
+              status: 'pending',
+              rawInput: permReq.rawInput,
+            },
+            options: opts,
+          })
+          .then((perm) => {
+            if (perm.outcome.outcome === 'cancelled') {
+              return { outcome: 'cancel' as const };
+            }
+            const optId = perm.outcome.optionId;
+            const matched = opts.find((o) => o.optionId === optId);
+            const cls = classifyPermissionOption(matched ?? { optionId: optId });
+            if (cls === 'cancel') {
+              return { outcome: 'cancel' as const };
+            }
+            const approved = cls === 'allow_once' || cls === 'allow_always';
+            return approved
+              ? { outcome: 'allow' as const, optionId: optId }
+              : { outcome: 'reject' as const, optionId: optId };
+          })
+          .catch(() => ({ outcome: 'cancel' as const }));
+        try {
+          return await Promise.race([permPromise, abortPromise]);
+        } finally {
+          if (onAbort) {
+            for (const s of abortSignals) s.removeEventListener('abort', onAbort);
+          }
+        }
+      },
     });
 
     if (execResult.ok) {
@@ -578,7 +857,8 @@ export class DirectApiAcpTransport implements AcpTransport {
   private _startedAt: string | null = null;
   private _lastError: string | null = null;
   private inboundWriter: WritableStreamDefaultWriter<AnyMessage> | null = null;
-  private outboundAbort: AbortController | null = null;
+  private outboundReader: ReadableStreamDefaultReader<AnyMessage> | null = null;
+  private agent: DirectApiAgent | null = null;
   private msgListeners = new Set<(msg: unknown) => void>();
   private diagListeners = new Set<(ev: DiagEvent) => void>();
 
@@ -611,17 +891,19 @@ export class DirectApiAcpTransport implements AcpTransport {
     const inbound = new TransformStream<AnyMessage, AnyMessage>();
     const outbound = new TransformStream<AnyMessage, AnyMessage>();
     this.inboundWriter = inbound.writable.getWriter();
-    this.outboundAbort = new AbortController();
 
     new AgentSideConnection(
-      (conn) =>
-        new DirectApiAgent(
+      (conn) => {
+        const agent = new DirectApiAgent(
           conn,
           this.getProvider,
           this.getAllowedCwds,
           (s, t) => this.emitDiag(s, t),
           this.cordisCtx,
-        ),
+        );
+        this.agent = agent;
+        return agent;
+      },
       { readable: inbound.readable, writable: outbound.writable },
     );
 
@@ -631,6 +913,7 @@ export class DirectApiAcpTransport implements AcpTransport {
     this.emitDiag('lifecycle', `Started built-in Direct-API ACP Server (${p.apiFormat} @ ${p.baseUrl})`);
 
     const reader = outbound.readable.getReader();
+    this.outboundReader = reader;
     const pump = async () => {
       try {
         while (this._running) {
@@ -643,21 +926,44 @@ export class DirectApiAcpTransport implements AcpTransport {
           this._lastError = err instanceof Error ? err.message : String(err);
           this.emitDiag('stderr', `Outbound stream error: ${this._lastError}`);
         }
+      } finally {
+        try {
+          reader.releaseLock();
+        } catch {
+          // ignore
+        }
+        if (this.outboundReader === reader) {
+          this.outboundReader = null;
+        }
       }
     };
     void pump();
   }
 
   async stop(): Promise<void> {
-    if (!this._running) return;
+    if (!this._running && !this.agent && !this.outboundReader && !this.inboundWriter) return;
     this._running = false;
-    this.outboundAbort?.abort();
+    const agent = this.agent;
+    const reader = this.outboundReader;
+    const writer = this.inboundWriter;
+    this.agent = null;
+    this.outboundReader = null;
+    this.inboundWriter = null;
     try {
-      await this.inboundWriter?.close();
+      await agent?.dispose();
     } catch {
       // ignore
     }
-    this.inboundWriter = null;
+    try {
+      await reader?.cancel();
+    } catch {
+      // ignore
+    }
+    try {
+      await writer?.close();
+    } catch {
+      // ignore
+    }
     this.emitDiag('lifecycle', 'Stopped built-in Direct-API ACP Server');
   }
 
@@ -687,25 +993,30 @@ export async function runDirectApiStdioServer(
   provider: DirectApiProvider,
   allowedCwds: string[],
 ): Promise<void> {
-  const ctx = createStandaloneDirectContext();
+  const ctx = await createStandaloneDirectContext({ loadPersistedPlugins: true });
   const stream = ndJsonStream(
     Writable.toWeb(process.stdout) as WritableStream<Uint8Array>,
     Readable.toWeb(process.stdin) as ReadableStream<Uint8Array>,
   );
+  const agentRef: { current: DirectApiAgent | null } = { current: null };
   const conn = new AgentSideConnection(
-    (c) =>
-      new DirectApiAgent(
+    (c) => {
+      const created = new DirectApiAgent(
         c,
         () => provider,
         () => allowedCwds,
         (_s, text) => process.stderr.write(`${text}\n`),
         ctx,
-      ),
+      );
+      agentRef.current = created;
+      return created;
+    },
     stream,
   );
   try {
     await conn.closed;
   } finally {
+    await agentRef.current?.dispose().catch(() => {});
     await ctx.fiber.dispose();
   }
 }

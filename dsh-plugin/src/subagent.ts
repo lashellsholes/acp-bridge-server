@@ -20,8 +20,13 @@ import {
   AcpBridgeClient,
   type BridgeSubagentRunRecord,
 } from './client.js';
+import {
+  resolveHostExecutionPolicy,
+  type BridgePermissionPolicy,
+  type HostAgentLike,
+} from './policy.js';
 
-export type BridgePermissionPolicy = 'allow' | 'reject';
+export type { BridgePermissionPolicy };
 
 export interface AcpBridgeProviderSpec {
   readonly providerName: string;
@@ -34,9 +39,14 @@ export interface AcpBridgeProviderSpec {
 const MAX_DIAGNOSTIC_BYTES = 4096;
 
 function truncateUtf8(text: string, maxBytes = MAX_DIAGNOSTIC_BYTES): string {
+  if (maxBytes <= 0) return '';
   const buf = Buffer.from(text, 'utf8');
   if (buf.length <= maxBytes) return text;
-  return buf.subarray(0, maxBytes).toString('utf8');
+  let end = maxBytes;
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) {
+    end--;
+  }
+  return buf.subarray(0, end).toString('utf8');
 }
 
 export function extractPromptText(prompt: readonly ContentBlock[]): string {
@@ -97,13 +107,33 @@ export class AcpBridgeSubagentProvider implements SubagentProvider {
     const displayName = AGENT_DISPLAY_NAMES[this.spec.targetAgent.toLowerCase()] ?? this.spec.targetAgent;
     const role = request.label?.trim() || `${displayName} (via acp-bridge-server)`;
 
+    const parentAgent: HostAgentLike | undefined =
+      request.parent && typeof request.parent === 'object'
+        ? (request.parent as HostAgentLike)
+        : undefined;
+    // Align strictly with DSH 0.3.0-rc.5 async subagent invariants:
+    // `@deepseek-ai/dsh-tool-subagent` returns immediately and the parent turn closes (`turnOpen === false`),
+    // while `@deepseek-ai/dsh-subagent` pins delegated subagents to `approvalPolicy: 'never'`.
+    // Calling `approvalService.request()` cross-turn would throw `'approval.request() outside an open turn'`.
+    // Under `workspace-write`, async subagents therefore fail closed to read-only (only `danger-full-access`
+    // allows non-interactive writes); interactive `workspace-write` delegation uses synchronous in-turn
+    // `acp_bridge_delegate`.
+    const policy = resolveHostExecutionPolicy(this.ctx, {
+      agent: parentAgent,
+      session: parentAgent?.session,
+      pluginPermission: this.spec.permission,
+      supportsInteractive: false,
+    });
+
     const spawned = await this.spec.client.spawnSubagent(
       {
         providerId: this.spec.targetAgent,
         task,
         role,
         cwd,
-        readonly: this.spec.permission === 'reject',
+        readonly: policy.readonly,
+        permissionMode: policy.permissionMode,
+        approvalMode: policy.approvalMode,
         timeoutMs: this.spec.timeoutMs,
       },
       request.signal,
@@ -114,6 +144,8 @@ export class AcpBridgeSubagentProvider implements SubagentProvider {
     const fold = new AssistantOutputFold();
     let streamedLen = 0;
 
+    const localCancel = new AbortController();
+
     const pushIncrementalOutput = (record: BridgeSubagentRunRecord): void => {
       if (record.output.length > streamedLen) {
         fold.pushText(record.output.slice(streamedLen));
@@ -122,7 +154,6 @@ export class AcpBridgeSubagentProvider implements SubagentProvider {
     };
     pushIncrementalOutput(spawned);
 
-    const localCancel = new AbortController();
     const flags = { cancelled: false };
     let diagnostic: string | undefined;
 

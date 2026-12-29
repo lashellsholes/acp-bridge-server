@@ -25,7 +25,7 @@
   ],
   "engines": {
     "dsh": ">=0.3.0-0 <1.0.0",
-    "node": ">=20.0.0"
+    "node": ">=20.11.0"
   },
   "dsh": {
     "bundle": {
@@ -34,19 +34,20 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "prepack": "node -e \"const fs=require('node:fs'),cp=require('node:child_process');if(!fs.existsSync('tsconfig.json'))process.exit(0);const l=process.platform==='win32'?'../server/node_modules/.bin/tsc.cmd':'../server/node_modules/.bin/tsc';const hasMonorepo=fs.existsSync(l)&&fs.existsSync('../server/node_modules/@types');if(!hasMonorepo&&fs.existsSync('lib/index.js'))process.exit(0);const b=hasMonorepo?l:(process.platform==='win32'?'tsc.cmd':'tsc');const r=cp.spawnSync(b,['-p','tsconfig.json'],{stdio:'inherit'});if(r.error&&r.error.code==='ENOENT'&&fs.existsSync('lib/index.js'))process.exit(0);if(r.error)throw r.error;process.exit(r.status??1);\"",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --test test/*.test.mjs"
+    "test": "tsc -p tsconfig.json && node --test test/*.test.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",
     "typescript": "^5.8.3"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "~4.2.1",
+    "@deepseek-ai/cordis": "^4.2.1",
     "@deepseek-ai/dsh-llm": ">=0.3.0-0 <1.0.0",
     "@deepseek-ai/dsh-session": ">=0.3.0-0 <1.0.0",
     "@deepseek-ai/dsh-subagent": ">=0.3.0-0 <1.0.0",
     "@deepseek-ai/dsh-tools": ">=0.3.0-0 <1.0.0",
-    "@deepseek-ai/schemastery": "~3.20.1"
+    "@deepseek-ai/schemastery": "^3.20.1"
   }
 }

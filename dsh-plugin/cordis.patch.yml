@@ -6,7 +6,7 @@
     - id: acp-bridge
       name: dsh-plugin-acp-bridge
       config:
-        baseUrl: !!js process.env.ACP_BRIDGE_URL || 'http://127.0.0.1:8787'
+        baseUrl: !!js process.env.ACP_BRIDGE_URL || 'http://127.0.0.1:12345'
         tokenEnv: ACP_BRIDGE_TOKEN
         tokenFile: ~/.config/acp-bridge-server/token
         permission: allow

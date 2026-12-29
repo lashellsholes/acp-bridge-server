@@ -23,7 +23,7 @@ export const name = 'acp-bridge';
 export const inject = ['subagents', 'tools', 'llm'] as const;
 
 export interface Config {
-  /** Base HTTP(S) URL of acp-bridge-server (default http://127.0.0.1:8787). */
+  /** Base HTTP(S) URL of acp-bridge-server (default http://127.0.0.1:12345). */
   baseUrl: string;
   /** Optional explicit Bearer token. Takes priority over tokenEnv and tokenFile. */
   token: string;
@@ -56,7 +56,7 @@ export interface Config {
 }
 
 export const Config: z<Config> = z.object({
-  baseUrl: z.string().default('http://127.0.0.1:8787'),
+  baseUrl: z.string().default('http://127.0.0.1:12345'),
   token: z.string().default(''),
   tokenEnv: z.string().default('ACP_BRIDGE_TOKEN'),
   tokenFile: z.string().default('~/.config/acp-bridge-server/token'),
@@ -170,6 +170,17 @@ export {
   llmRouteForAgent,
   type AcpBridgeLlmOptions,
 } from './llm.js';
+export {
+  createBridgePermissionHandler,
+  formatPermissionDetail,
+  isPathInsideDir,
+  resolveHostExecutionPolicy,
+  resolveSessionCwd,
+  resolveWorkspaceScopedPath,
+  type HostAgentLike,
+  type ResolveHostPolicyOptions,
+  type ResolvedHostExecutionPolicy,
+} from './policy.js';
 export {
   AcpBridgeSubagentProvider,
   extractPromptText,

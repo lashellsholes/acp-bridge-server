@@ -1,9 +1,18 @@
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import { z } from 'zod';
-import { CONFIG_DIR } from '../config.js';
+import {
+  CONFIG_DIR,
+  isPathWithinRoot,
+  resolveRealPathWithMissingSuffix,
+} from '../config.js';
+import { badRequest } from '../errors.js';
+import {
+  PROTECTED_CORE_CONTROL_FILES,
+  getProtectedConfigDirs,
+  getProtectedControlFilePaths,
+} from '../security-policy.js';
 import type { AuditLogEntry, BridgePluginMeta, PluginConfigField } from '../cordis/types.js';
 
 export const id = 'builtin:audit-logger';
@@ -16,11 +25,57 @@ export const category: BridgePluginMeta['category'] = 'observability';
 export const defaultEnabled = true;
 export const inject = ['acp', 'tools'] as const;
 
+const MAX_AUDIT_FILE_BYTES = 10 * 1024 * 1024;
+const MAX_PENDING_AUDIT_LINES = 2000;
+const AUDIT_FLUSH_BATCH_SIZE = 64;
+const AUDIT_FLUSH_INTERVAL_MS = 100;
+
+export function resolveSafeAuditJsonlPath(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (!trimmed) return '';
+  const { realConfigDir, realPluginsDir } = getProtectedConfigDirs();
+  const resolved = resolveRealPathWithMissingSuffix(trimmed);
+  if (!isPathWithinRoot(resolved, realConfigDir) || resolved === realConfigDir) {
+    throw badRequest(`审计日志路径必须严格位于受控配置目录 (${realConfigDir}) 内`);
+  }
+  if (isPathWithinRoot(resolved, realPluginsDir)) {
+    throw badRequest(`审计日志路径禁止指向受控插件目录 (${realPluginsDir})`);
+  }
+  const base = path.basename(resolved).toLowerCase();
+  if (
+    PROTECTED_CORE_CONTROL_FILES.has(base) ||
+    getProtectedControlFilePaths().has(resolved) ||
+    base.includes('.tmp.')
+  ) {
+    throw badRequest(`审计日志路径禁止指向核心控制文件: "${base}"`);
+  }
+  if (!base.endsWith('.jsonl') && !base.endsWith('.log')) {
+    throw badRequest('审计日志路径仅支持 .jsonl 或 .log 扩展名');
+  }
+  return resolved;
+}
+
 export const Config = z.object({
   maxEntries: z.number().int().min(20).max(2000).default(200),
   logOutboundUpdates: z.boolean().default(false),
   persistJsonl: z.boolean().default(false),
-  jsonlPath: z.string().default(path.join(CONFIG_DIR, 'audit.jsonl')),
+  jsonlPath: z
+    .string()
+    .default('')
+    .refine(
+      (val) => {
+        if (!val.trim()) return true;
+        try {
+          resolveSafeAuditJsonlPath(val);
+          return true;
+        } catch {
+          return false;
+        }
+      },
+      {
+        message: `审计日志路径必须位于受控配置目录 (${CONFIG_DIR}) 内、非插件目录与核心控制文件，且以 .jsonl 或 .log 结尾`,
+      },
+    ),
 });
 
 export type AuditLoggerConfig = z.infer<typeof Config>;
@@ -50,24 +105,9 @@ export const configFields: PluginConfigField[] = [
     label: 'JSONL 审计文件路径',
     type: 'string',
     placeholder: path.join(CONFIG_DIR, 'audit.jsonl'),
-    defaultValue: path.join(CONFIG_DIR, 'audit.jsonl'),
+    defaultValue: '',
   },
 ];
-
-let auditBuffer: AuditLogEntry[] = [];
-let auditActive = false;
-
-export function getAuditLogSnapshot(limit = 80): { active: boolean; entries: AuditLogEntry[] } {
-  const safeLimit = Math.max(1, Math.min(500, limit));
-  return {
-    active: auditActive,
-    entries: auditBuffer.slice(-safeLimit).reverse(),
-  };
-}
-
-export function clearAuditLogBuffer(): void {
-  auditBuffer = [];
-}
 
 function summarizeInbound(method: string | undefined, params: any): string {
   if (!method) return 'JSON-RPC 响应回传';
@@ -89,31 +129,148 @@ function summarizeInbound(method: string | undefined, params: any): string {
 
 export function apply(ctx: Context, rawConfig?: Partial<AuditLoggerConfig>) {
   const cfg = Config.parse(rawConfig ?? {});
+  const effectivePath =
+    cfg.jsonlPath.trim() ||
+    (cfg.persistJsonl ? path.join(getProtectedConfigDirs().realConfigDir, 'audit.jsonl') : '');
+  const safeJsonlPath = effectivePath ? resolveSafeAuditJsonlPath(effectivePath) : '';
+  const openFlags =
+    fs.constants.O_WRONLY |
+    fs.constants.O_APPEND |
+    fs.constants.O_CREAT |
+    (typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0);
+
+  if (cfg.persistJsonl && safeJsonlPath) {
+    try {
+      fs.mkdirSync(path.dirname(safeJsonlPath), { recursive: true, mode: 0o700 });
+    } catch {
+      // ignore init dir error; async writer will handle/ignore
+    }
+  }
+
+  let pendingLines: string[] = [];
+  let pendingHead = 0;
+  let droppedCount = 0;
+  let flushTimer: ReturnType<typeof setTimeout> | null = null;
+  let flushing: Promise<void> | null = null;
+  let disposed = false;
+
+  const pendingCount = (): number => pendingLines.length - pendingHead;
+
+  const writeBatchPayload = async (payload: string): Promise<void> => {
+    if (!safeJsonlPath || !payload) return;
+    try {
+      try {
+        const lst = await fs.promises.lstat(safeJsonlPath);
+        if (!lst.isSymbolicLink() && lst.isFile() && lst.size >= MAX_AUDIT_FILE_BYTES) {
+          await fs.promises.rename(safeJsonlPath, `${safeJsonlPath}.1`);
+        }
+      } catch {
+        // file does not exist yet or cannot be rotated; proceed to open/create
+      }
+      const fh = await fs.promises.open(safeJsonlPath, openFlags, 0o600);
+      try {
+        await fh.writeFile(payload, 'utf8');
+      } finally {
+        await fh.close();
+      }
+    } catch {
+      // ignore disk write failure to avoid disrupting RPC flow
+    }
+  };
+
+  const scheduleTimerFlush = () => {
+    if (disposed || flushTimer || flushing) return;
+    flushTimer = setTimeout(() => {
+      flushTimer = null;
+      void flushPending();
+    }, AUDIT_FLUSH_INTERVAL_MS);
+    flushTimer.unref?.();
+  };
+
+  const flushPending = (): Promise<void> => {
+    if (flushing) return flushing;
+    if (pendingCount() === 0 && droppedCount === 0) return Promise.resolve();
+    flushing = (async () => {
+      try {
+        while (pendingCount() > 0 || droppedCount > 0) {
+          const batch = pendingHead === 0 ? pendingLines : pendingLines.slice(pendingHead);
+          pendingLines = [];
+          pendingHead = 0;
+          const dropped = droppedCount;
+          droppedCount = 0;
+
+          let prefix = '';
+          if (dropped > 0) {
+            const warnEntry: AuditLogEntry = {
+              id: `audit_drop_${Date.now()}`,
+              ts: Date.now(),
+              providerId: 'system',
+              category: 'plugin',
+              status: 'error',
+              summary: `audit-logger queue overflow: dropped ${dropped} oldest audit line(s)`,
+              detail: { droppedCount: dropped, maxPendingLines: MAX_PENDING_AUDIT_LINES },
+            };
+            prefix = JSON.stringify(warnEntry) + '\n';
+          }
+          const payload = prefix + batch.join('');
+          if (payload) {
+            await writeBatchPayload(payload);
+          }
+        }
+      } finally {
+        flushing = null;
+        if (!disposed && (pendingCount() > 0 || droppedCount > 0)) {
+          if (pendingCount() >= AUDIT_FLUSH_BATCH_SIZE) {
+            void flushPending();
+          } else {
+            scheduleTimerFlush();
+          }
+        }
+      }
+    })();
+    return flushing;
+  };
 
   const append = (entry: Omit<AuditLogEntry, 'id' | 'ts'>) => {
-    const rec: AuditLogEntry = {
-      id: crypto.randomBytes(6).toString('hex'),
-      ts: Date.now(),
-      ...entry,
-    };
-    auditBuffer.push(rec);
-    if (auditBuffer.length > cfg.maxEntries) {
-      auditBuffer.splice(0, auditBuffer.length - cfg.maxEntries);
-    }
-    if (cfg.persistJsonl && cfg.jsonlPath.trim()) {
-      try {
-        fs.mkdirSync(path.dirname(cfg.jsonlPath), { recursive: true });
-        fs.appendFileSync(cfg.jsonlPath, JSON.stringify(rec) + '\n', { mode: 0o600 });
-      } catch {
-        // ignore disk write failure to avoid disrupting RPC flow
+    const rec = ctx.acp.recordAudit(entry, cfg.maxEntries);
+    if (cfg.persistJsonl && safeJsonlPath && !disposed) {
+      const line = JSON.stringify(rec) + '\n';
+      if (pendingCount() >= MAX_PENDING_AUDIT_LINES) {
+        pendingHead += 1;
+        droppedCount += 1;
+        if (pendingHead >= MAX_PENDING_AUDIT_LINES) {
+          pendingLines = pendingLines.slice(pendingHead);
+          pendingHead = 0;
+        }
+      }
+      pendingLines.push(line);
+      if (pendingCount() >= AUDIT_FLUSH_BATCH_SIZE) {
+        if (flushTimer) {
+          clearTimeout(flushTimer);
+          flushTimer = null;
+        }
+        void flushPending();
+      } else {
+        scheduleTimerFlush();
       }
     }
   };
 
   ctx.effect(() => {
-    auditActive = true;
-    return () => {
-      auditActive = false;
+    ctx.acp.setAuditActive(true);
+    return async () => {
+      disposed = true;
+      if (flushTimer) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      ctx.acp.setAuditActive(false);
+      if (flushing) {
+        await flushing;
+      }
+      if (pendingCount() > 0 || droppedCount > 0) {
+        await flushPending();
+      }
     };
   }, 'audit-logger.active');
 

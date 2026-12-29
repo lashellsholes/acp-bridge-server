@@ -1,9 +1,28 @@
 import { ChildProcess, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
-import { getAugmentedPath } from './config.js';
+import {
+  resolveRealPathWithMissingSuffix,
+  sanitizeChildEnv,
+  validateAllowedCwd,
+} from './config.js';
 import { AcpEventEnvelope, DiagEvent, StdioProvider } from './types.js';
+
+/**
+ * Check whether any process still belongs to POSIX process group `-pid`.
+ * Returns false on Windows or when `process.kill(-pid, 0)` reports `ESRCH`.
+ */
+export function isProcessGroupAlive(pid: number | undefined | null): boolean {
+  if (process.platform === 'win32' || !pid || pid <= 0) return false;
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (err: any) {
+    return err?.code !== 'ESRCH';
+  }
+}
 
 export interface AcpTransport {
   readonly kind: 'stdio' | 'direct-api';
@@ -16,19 +35,30 @@ export interface AcpTransport {
   send(msg: unknown): Promise<void>;
   onMessage(cb: (msg: unknown) => void): () => void;
   onDiag(cb: (ev: DiagEvent) => void): () => void;
+  onExit?(cb: (code: number | null, signal: NodeJS.Signals | null) => void): () => void;
 }
 
 export class EventHub {
+  readonly instanceId: string = randomUUID();
   private seq = 0;
   private readonly ring: AcpEventEnvelope[] = [];
   private readonly maxRing: number;
   private readonly subscribers = new Set<(env: AcpEventEnvelope) => void>();
+  private readonly closeListeners = new Set<() => void>();
 
   constructor(maxRing = 800) {
     this.maxRing = maxRing;
   }
 
   get lastSeq(): number {
+    return this.seq;
+  }
+
+  get currentSeq(): number {
+    return this.seq;
+  }
+
+  getLastSeq(): number {
     return this.seq;
   }
 
@@ -67,20 +97,55 @@ export class EventHub {
       this.subscribers.delete(cb);
     };
   }
+
+  onClose(cb: () => void): () => void {
+    this.closeListeners.add(cb);
+    return () => {
+      this.closeListeners.delete(cb);
+    };
+  }
+
+  close(): void {
+    this.subscribers.clear();
+    const listeners = Array.from(this.closeListeners);
+    this.closeListeners.clear();
+    for (const cb of listeners) {
+      try {
+        cb();
+      } catch {
+        // ignore close listener error
+      }
+    }
+  }
 }
 
 export class StdioAcpTransport implements AcpTransport {
   readonly kind = 'stdio' as const;
   private child: ChildProcess | null = null;
+  private startingChild: ChildProcess | null = null;
+  private startingPromise: Promise<void> | null = null;
+  private stoppingPromise: Promise<void> | null = null;
+  private _ready = false;
+  private _stopping = false;
   private msgListeners = new Set<(msg: unknown) => void>();
   private diagListeners = new Set<(ev: DiagEvent) => void>();
+  private exitListeners = new Set<(code: number | null, signal: NodeJS.Signals | null) => void>();
   private _startedAt: string | null = null;
   private _lastError: string | null = null;
 
-  constructor(private readonly provider: StdioProvider) {}
+  constructor(
+    private readonly provider: StdioProvider,
+    private readonly getAllowedCwds?: () => string[],
+  ) {}
 
   get running(): boolean {
-    return Boolean(this.child && !this.child.killed && this.child.exitCode === null);
+    return Boolean(
+      this._ready &&
+        this.child &&
+        !this.child.killed &&
+        this.child.exitCode === null &&
+        this.child.signalCode === null,
+    );
   }
 
   get pid(): number | null {
@@ -100,28 +165,72 @@ export class StdioAcpTransport implements AcpTransport {
     for (const cb of this.diagListeners) cb(ev);
   }
 
+  private killProcessTree(proc: ChildProcess, signal: NodeJS.Signals): void {
+    if (process.platform !== 'win32' && proc.pid) {
+      try {
+        process.kill(-proc.pid, signal);
+        return;
+      } catch (err: any) {
+        if (err?.code === 'ESRCH') {
+          // Fall through to direct child kill in case process group is already gone
+        }
+      }
+    }
+    if (proc.exitCode === null && proc.signalCode === null) {
+      try {
+        proc.kill(signal);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
   async start(): Promise<void> {
     if (this.running) return;
+    if (this.startingPromise) return this.startingPromise;
+    while (this.stoppingPromise) {
+      await this.stoppingPromise;
+    }
+    if (this.running) return;
+    if (this.startingPromise) return this.startingPromise;
+    this._stopping = false;
+    const p = this.startInternal().finally(() => {
+      if (this.startingPromise === p) {
+        this.startingPromise = null;
+      }
+    });
+    this.startingPromise = p;
+    return p;
+  }
+
+  private async startInternal(): Promise<void> {
     this._lastError = null;
     const rawCmd = this.provider.command.trim();
     const cmd = rawCmd.startsWith('~') ? path.join(os.homedir(), rawCmd.slice(1)) : rawCmd;
-    const cwdRaw = this.provider.defaultCwd?.trim() || os.homedir();
-    const cwd = cwdRaw.startsWith('~') ? path.join(os.homedir(), cwdRaw.slice(1)) : cwdRaw;
+    const allowed = this.getAllowedCwds?.();
+    const cwdRaw =
+      this.provider.defaultCwd?.trim() ||
+      (allowed && allowed.length > 0 ? allowed[0] : '') ||
+      os.homedir();
+    const cwd = allowed
+      ? validateAllowedCwd(cwdRaw, allowed)
+      : resolveRealPathWithMissingSuffix(cwdRaw);
 
     this.emitDiag('lifecycle', `Spawning: ${cmd} ${this.provider.args.join(' ')} (cwd=${cwd})`);
 
-    const mergedEnv: NodeJS.ProcessEnv = {
-      ...process.env,
-      PATH: getAugmentedPath(),
-      ...this.provider.env,
-    };
+    const mergedEnv = sanitizeChildEnv(process.env, this.provider.env, { stripApiKeys: false });
     const proc = spawn(cmd, this.provider.args, {
       cwd,
       env: mergedEnv,
       stdio: ['pipe', 'pipe', 'pipe'],
+      detached: process.platform !== 'win32',
     });
-    this.child = proc;
-    this._startedAt = new Date().toISOString();
+    this.startingChild = proc;
+
+    proc.stdin?.on('error', (err) => {
+      this._lastError = err.message;
+      this.emitDiag('lifecycle', `Process stdin error: ${err.message}`);
+    });
 
     if (proc.stdout) {
       const rl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
@@ -152,8 +261,19 @@ export class StdioAcpTransport implements AcpTransport {
 
     proc.on('exit', (code, signal) => {
       this.emitDiag('lifecycle', `Process exited (code=${code ?? 'null'}, signal=${signal ?? 'null'})`);
+      if (this.startingChild === proc) {
+        this.startingChild = null;
+      }
       if (this.child === proc) {
         this.child = null;
+        this._ready = false;
+      }
+      for (const cb of this.exitListeners) {
+        try {
+          cb(code, signal);
+        } catch {
+          // ignore listener error
+        }
       }
     });
 
@@ -179,51 +299,126 @@ export class StdioAcpTransport implements AcpTransport {
       proc.once('error', onErr);
       proc.once('exit', onExit);
     });
+
+    if (this._stopping || proc.exitCode !== null || proc.signalCode !== null || proc.killed) {
+      this.startingChild = null;
+      const pgid = proc.pid;
+      if (proc.exitCode === null && proc.signalCode === null && !proc.killed) {
+        this.killProcessTree(proc, 'SIGTERM');
+      }
+      if (pgid && isProcessGroupAlive(pgid)) {
+        const cleanupTimer = setTimeout(() => {
+          if (isProcessGroupAlive(pgid)) {
+            try {
+              process.kill(-pgid, 'SIGKILL');
+            } catch {
+              // ignore
+            }
+          }
+        }, 500);
+        cleanupTimer.unref?.();
+      }
+      throw new Error(`进程启动过程中已停止: ${cmd}`);
+    }
+
+    this.startingChild = null;
+    this.child = proc;
+    this._ready = true;
+    this._startedAt = new Date().toISOString();
   }
 
   async stop(): Promise<void> {
-    const proc = this.child;
+    this._stopping = true;
+    this._ready = false;
+    if (this.stoppingPromise) {
+      return this.stoppingPromise;
+    }
+    const proc = this.child ?? this.startingChild;
     if (!proc) return;
     this.child = null;
+    this.startingChild = null;
     this.emitDiag('lifecycle', `Stopping process pid=${proc.pid ?? '?'}`);
-    try {
-      proc.stdin?.end();
-    } catch {
-      // ignore
-    }
-    await new Promise<void>((resolve) => {
-      if (proc.exitCode !== null) {
-        resolve();
-        return;
-      }
-      const killTimer = setTimeout(() => {
-        try {
-          proc.kill('SIGKILL');
-        } catch {
-          // ignore
-        }
-        resolve();
-      }, 2500);
-      proc.once('exit', () => {
-        clearTimeout(killTimer);
-        resolve();
-      });
+    const teardown = (async () => {
       try {
-        proc.kill('SIGTERM');
+        proc.stdin?.end();
       } catch {
-        clearTimeout(killTimer);
-        resolve();
+        // ignore
+      }
+      await new Promise<void>((resolve) => {
+        const pgid = proc.pid;
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+        const drainRemainingGroup = (maxWaitMs: number) => {
+          if (!pgid || !isProcessGroupAlive(pgid)) {
+            done();
+            return;
+          }
+          const deadline = Date.now() + maxWaitMs;
+          const poll = () => {
+            if (!isProcessGroupAlive(pgid)) {
+              done();
+              return;
+            }
+            if (Date.now() >= deadline) {
+              try {
+                process.kill(-pgid, 'SIGKILL');
+              } catch {
+                // ignore
+              }
+              done();
+              return;
+            }
+            setTimeout(poll, 50);
+          };
+          setTimeout(poll, 50);
+        };
+        if (proc.exitCode !== null || proc.signalCode !== null) {
+          if (pgid && isProcessGroupAlive(pgid)) {
+            try {
+              process.kill(-pgid, 'SIGKILL');
+            } catch {
+              // ignore
+            }
+          }
+          done();
+          return;
+        }
+        const killTimer = setTimeout(() => {
+          this.killProcessTree(proc, 'SIGKILL');
+          done();
+        }, 2500);
+        proc.once('exit', () => {
+          clearTimeout(killTimer);
+          drainRemainingGroup(500);
+        });
+        try {
+          this.killProcessTree(proc, 'SIGTERM');
+        } catch {
+          clearTimeout(killTimer);
+          done();
+        }
+      });
+    })().finally(() => {
+      if (this.stoppingPromise === teardown) {
+        this.stoppingPromise = null;
       }
     });
+    this.stoppingPromise = teardown;
+    return teardown;
   }
 
   async send(msg: unknown): Promise<void> {
-    if (!this.running || !this.child?.stdin || this.child.stdin.destroyed) {
+    const stdin = this.child?.stdin;
+    if (!this.running || !stdin || stdin.destroyed || !stdin.writable) {
       throw new Error('ACP 子进程未运行或 stdin 不可写');
     }
     const line = JSON.stringify(msg) + '\n';
     await new Promise<void>((resolve, reject) => {
-      this.child!.stdin!.write(line, 'utf8', (err) => {
+      stdin.write(line, 'utf8', (err) => {
         if (err) reject(err);
         else resolve();
       });
@@ -238,5 +433,10 @@ export class StdioAcpTransport implements AcpTransport {
   onDiag(cb: (ev: DiagEvent) => void): () => void {
     this.diagListeners.add(cb);
     return () => this.diagListeners.delete(cb);
+  }
+
+  onExit(cb: (code: number | null, signal: NodeJS.Signals | null) => void): () => void {
+    this.exitListeners.add(cb);
+    return () => this.exitListeners.delete(cb);
   }
 }

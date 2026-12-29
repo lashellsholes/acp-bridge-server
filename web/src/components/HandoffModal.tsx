@@ -97,9 +97,14 @@ export const HandoffModal: React.FC<Props> = ({
       availableProviders.find((p) => p.id !== sourceProviderId)?.id ||
       availableProviders[0]?.id ||
       '';
-    setTargetProviderId((prev) => prev || fallbackTarget);
+    const nextTarget = availableProviders.some(
+      (p) => p.id === targetProviderId && p.id !== sourceProviderId,
+    )
+      ? targetProviderId
+      : fallbackTarget;
+    setTargetProviderId(nextTarget);
     void loadStats();
-    void generateHandoff(fallbackTarget, '');
+    void generateHandoff(nextTarget, '');
   }, [open]);
 
   if (!open) return null;
