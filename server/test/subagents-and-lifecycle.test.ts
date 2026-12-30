@@ -363,56 +363,6 @@ test('F-05, F-20, F-21, F-53: spawn_subagent is mutating, Direct-API interactive
   }
 });
 
-test('R9 F-15: normalizeModeId splits camelCase so acceptEdits and dontAsk match policy across isStdioModeSafeForRun and resolveStdioSubagentMode', () => {
-  // Positive & negative controls for claude-agent-acp camelCase acceptEdits
-  assert.equal(
-    isStdioModeSafeForRun('acceptEdits', 'workspace-write', 'auto-allow'),
-    true,
-    'F-15: acceptEdits must normalize to accept-edits and be allowed under workspace-write + auto-allow',
-  );
-  assert.equal(
-    isStdioModeSafeForRun('acceptEdits', 'workspace-write', 'interactive'),
-    false,
-    'F-15: acceptEdits must remain rejected under workspace-write + interactive',
-  );
-  assert.equal(
-    isStdioModeSafeForRun('acceptEdits', 'read-only', 'readonly-reject'),
-    false,
-    'F-15: acceptEdits must remain rejected under read-only',
-  );
-  // Anti-regression: camelCase dontAsk splits to dont-ask and MUST stay blocked by UNSAFE_AUTO_MODE_RE
-  assert.equal(
-    isStdioModeSafeForRun('dontAsk', 'workspace-write', 'auto-allow'),
-    false,
-    'F-15: camelCase dontAsk must still be rejected as unsafe auto mode',
-  );
-  assert.equal(
-    isStdioModeSafeForRun('dontAsk', 'workspace-write', 'interactive'),
-    false,
-    'F-15: camelCase dontAsk must be rejected under interactive',
-  );
-  assert.equal(
-    isStdioModeSafeForRun('readOnly', 'read-only', 'readonly-reject'),
-    true,
-    'F-15: camelCase readOnly must normalize to read-only and be allowed in read-only mode',
-  );
-  assert.equal(
-    resolveStdioSubagentMode('workspace-write', 'auto-allow', ['plan', 'acceptEdits']),
-    'acceptEdits',
-    'F-15: resolveStdioSubagentMode must pick acceptEdits for workspace-write + auto-allow',
-  );
-  assert.equal(
-    resolveStdioSubagentMode('workspace-write', 'interactive', ['plan', 'acceptEdits']),
-    undefined,
-    'F-15: resolveStdioSubagentMode must never pick acceptEdits for workspace-write + interactive',
-  );
-  assert.equal(
-    resolveStdioSubagentMode('danger-full-access', 'auto-allow', ['plan', 'acceptEdits']),
-    'acceptEdits',
-    'F-15: resolveStdioSubagentMode must pick acceptEdits fallback for danger-full-access',
-  );
-});
-
 test('R9 F-05: concurrent subagent permission requests preserve strict FIFO pendingPermission head without LIFO overwrite or dsh-plugin handledIds deadlock', async () => {
   const tmpDir = makeTempDir('acp-r9-f05-fifo-');
   const ws = path.join(tmpDir, 'ws');
@@ -858,108 +808,6 @@ test('R8 F-01: throwing subagent/updated listener is isolated with stderr diag, 
   }
 });
 
-test('R8 F-03: SubagentsService.spawn rejects explicitly requested disabled providers with 403 forbidden', async () => {
-  const tmpDir = makeTempDir('acp-r8-f03-');
-  const ws = path.join(tmpDir, 'ws');
-  fs.mkdirSync(ws, { recursive: true });
-  const kernel = await createIsolatedKernel(tmpDir);
-
-  try {
-    kernel.manager.updateSettings({ allowedCwds: [ws] });
-    const mockAdapter: LlmAdapter = {
-      format: 'openai-compatible',
-      displayName: 'R8 F-03 Mock Adapter',
-      async *stream(_req: LlmStreamRequest): AsyncIterable<LlmStreamChunk> {
-        yield { type: 'text-delta', text: 'ENABLED_OK' };
-        yield { type: 'finish', reason: 'stop' };
-      },
-    };
-    kernel.llm.registerAdapter(mockAdapter, kernel.ctx);
-
-    await kernel.manager.createProvider({
-      id: 'r8-f03-disabled-api',
-      kind: 'direct-api',
-      name: 'Disabled Direct API',
-      apiFormat: 'openai-compatible',
-      baseUrl: 'http://127.0.0.1:1/v1',
-      apiKey: 'test-key',
-      apiKeyEnv: '',
-      models: ['m1'],
-      defaultModel: 'm1',
-      systemPrompt: '',
-      toolsMode: 'chat-only',
-      defaultCwd: ws,
-      enabled: false,
-    });
-    await kernel.manager.createProvider({
-      id: 'r8-f03-disabled-stdio',
-      kind: 'stdio',
-      name: 'Disabled Stdio CLI',
-      command: process.execPath,
-      args: ['-e', 'process.exit(0)'],
-      env: {},
-      defaultCwd: ws,
-      enabled: false,
-    });
-    await kernel.manager.createProvider({
-      id: 'r8-f03-enabled-api',
-      kind: 'direct-api',
-      name: 'Enabled Direct API',
-      apiFormat: 'openai-compatible',
-      baseUrl: 'http://127.0.0.1:1/v1',
-      apiKey: 'test-key',
-      apiKeyEnv: '',
-      models: ['m1'],
-      defaultModel: 'm1',
-      systemPrompt: '',
-      toolsMode: 'chat-only',
-      defaultCwd: ws,
-      enabled: true,
-    });
-
-    for (const disabledId of ['r8-f03-disabled-api', 'r8-f03-disabled-stdio']) {
-      assert.throws(
-        () =>
-          kernel.subagents.spawn({
-            providerId: disabledId,
-            task: 'attempt disabled provider',
-            cwd: ws,
-            readonly: true,
-          }),
-        (err: unknown) => {
-          assert.ok(err instanceof DomainError, `Expected DomainError for ${disabledId}`);
-          assert.equal(err.statusCode, 403, `Expected 403 forbidden for ${disabledId}`);
-          assert.match(err.message, /已被禁用/);
-          return true;
-        },
-      );
-      await assert.rejects(
-        () => kernel.manager.startProvider(disabledId),
-        (err: unknown) => {
-          assert.ok(err instanceof DomainError, `Expected DomainError on startProvider(${disabledId})`);
-          assert.equal(err.statusCode, 403, `F-10: startProvider must reject disabled provider ${disabledId} with 403`);
-          assert.match(err.message, /已被禁用/);
-          return true;
-        },
-      );
-    }
-
-    // Positive control: enabled provider spawns and completes normally
-    const okRun = kernel.subagents.spawn({
-      providerId: 'r8-f03-enabled-api',
-      task: 'run enabled provider',
-      cwd: ws,
-      readonly: true,
-    });
-    const [doneOk] = await kernel.subagents.wait([okRun.id], 5000);
-    assert.equal(doneOk.status, 'completed');
-    assert.equal(doneOk.output, 'ENABLED_OK');
-  } finally {
-    await kernel.dispose();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
-});
-
 test('R8 F-04: monotonic readonly lock prevents readonly:false from weakening permissionMode:read-only under allow-all', async () => {
   const tmpDir = makeTempDir('acp-r8-f04-');
   const ws = path.join(tmpDir, 'ws');
@@ -1159,6 +1007,16 @@ test('R8 F-09 & F-17: isStdioModeSafeForRun positive allowlist & workspace-write
     false,
     'F-09: accept-edit MUST be rejected under workspace-write + interactive',
   );
+  // R9 F-15: camelCase normalization (`acceptEdits`, `dontAsk`, `readOnly`)
+  assert.equal(isStdioModeSafeForRun('acceptEdits', 'workspace-write', 'auto-allow'), true);
+  assert.equal(isStdioModeSafeForRun('acceptEdits', 'workspace-write', 'interactive'), false);
+  assert.equal(isStdioModeSafeForRun('acceptEdits', 'read-only', 'readonly-reject'), false);
+  assert.equal(isStdioModeSafeForRun('dontAsk', 'workspace-write', 'auto-allow'), false);
+  assert.equal(isStdioModeSafeForRun('dontAsk', 'workspace-write', 'interactive'), false);
+  assert.equal(isStdioModeSafeForRun('readOnly', 'read-only', 'readonly-reject'), true);
+  assert.equal(resolveStdioSubagentMode('workspace-write', 'auto-allow', ['plan', 'acceptEdits']), 'acceptEdits');
+  assert.equal(resolveStdioSubagentMode('workspace-write', 'interactive', ['plan', 'acceptEdits']), undefined);
+  assert.equal(resolveStdioSubagentMode('danger-full-access', 'auto-allow', ['plan', 'acceptEdits']), 'acceptEdits');
   assert.equal(isStdioModeSafeForRun('bypassPermissions', 'workspace-write', 'auto-allow'), false);
   assert.equal(isStdioModeSafeForRun('yolo', 'workspace-write', 'auto-allow'), false);
   assert.equal(isStdioModeSafeForRun('workspace-write', 'workspace-write', 'interactive'), true);
@@ -1200,6 +1058,11 @@ rl.on('line', (line) => {
       },
     });
   } else if (m.method === 'session/set_config_option' || m.method === 'session/set_mode') {
+    fs.appendFileSync(
+      ${JSON.stringify(opts.promptLogPath)},
+      'MODE_RPC:' + JSON.stringify(m.params?.value ?? m.params?.modeId ?? '') + '\\n',
+      'utf8',
+    );
     if (${JSON.stringify(Boolean(opts.rejectModeRpc))}) {
       send({ jsonrpc: '2.0', id: m.id, error: { code: -32000, message: 'mode rpc rejected' } });
     } else {
@@ -1312,6 +1175,41 @@ rl.on('line', (line) => {
     assert.equal(doneAcceptInt.status, 'failed');
     assert.match(doneAcceptInt.error || '', /降级失败|accept-edits/);
     assert.equal(fs.existsSync(acceptIntLog), false, 'session/prompt must NOT run for accept-edits under interactive');
+
+    // (d) R2 F-06 reverse monotonic readonly lock: readonly: true MUST override permissionMode: 'danger-full-access'
+    // and send session/set_config_option('read-only') rather than 'full-access' to external stdio CLI!
+    const roLockLog = path.join(tmpDir, 'ro-lock.log');
+    const roLockCli = writeModeCli('ro-lock.mjs', {
+      currentModeId: 'full-access',
+      availableModes: ['read-only', 'workspace-write', 'full-access'],
+      promptLogPath: roLockLog,
+    });
+    await kernel.manager.createProvider({
+      id: 'r2-f06-ro-lock',
+      kind: 'stdio',
+      name: 'R2 F-06 Readonly Lock CLI',
+      command: process.execPath,
+      args: [roLockCli],
+      env: {},
+      defaultCwd: ws,
+      enabled: true,
+    });
+    const runRoLocked = kernel.subagents.spawn({
+      providerId: 'r2-f06-ro-lock',
+      task: 'readonly:true must clamp danger-full-access down to read-only',
+      cwd: ws,
+      readonly: true,
+      permissionMode: 'danger-full-access',
+      approvalMode: 'auto-allow',
+    });
+    assert.equal(runRoLocked.readonly, true);
+    assert.equal(runRoLocked.permissionMode, 'read-only');
+    assert.equal(runRoLocked.approvalMode, 'readonly-reject');
+    const [doneRoLocked] = await kernel.subagents.wait([runRoLocked.id], 5000);
+    assert.equal(doneRoLocked.status, 'completed', `Expected readonly-clamped run to complete, err=${doneRoLocked.error}`);
+    const roLockTrace = fs.readFileSync(roLockLog, 'utf8');
+    assert.ok(roLockTrace.includes('MODE_RPC:"read-only"'), `Expected CLI mode downgraded to read-only, got: ${roLockTrace}`);
+    assert.equal(roLockTrace.includes('MODE_RPC:"full-access"'), false, 'CLI must NEVER receive full-access when readonly:true');
   } finally {
     await kernel.dispose();
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -1637,10 +1535,10 @@ setInterval(() => {}, 1000);
     await directSigtermSeen;
     await stop2;
     const stop2Elapsed = Date.now() - t0;
+    assert.ok(stop2Elapsed >= 180, `Second concurrent stop() must wait for stoppingPromise (>=180ms), got ${stop2Elapsed}ms`);
+    assert.equal(isAlive(directPid), false, `Child PID ${directPid} must already be exited when stop2 resolves (before awaiting stop1)`);
     await stop1;
     unsubDirectDiag();
-    assert.ok(stop2Elapsed >= 180, `Second concurrent stop() must wait for stoppingPromise (>=180ms), got ${stop2Elapsed}ms`);
-    assert.equal(isAlive(directPid), false, `Child PID ${directPid} must already be exited when concurrent stop() resolves`);
 
     // 2. F-08 / R3 F-22: await READY & SIGTERM_SEEN before firing concurrent startProvider() (zero blind sleep!)
     kernel.manager.updateSettings({ allowedCwds: [tmpDir] });
@@ -2608,33 +2506,18 @@ rl.on('line', (line) => {
   }
 });
 
-test('R3 F-07: spawn_subagent(readonly=false, wait=true) forwards pendingPermission to parent requestPermission and fails fast when missing', async () => {
+test('R3 F-07: spawn_subagent(readonly=false, wait=true) fails fast without parent requestPermission channel', async () => {
   const tmpDir = makeTempDir('acp-r3-f07-');
   const kernel = await createIsolatedKernel(tmpDir);
 
   try {
     kernel.manager.updateSettings({ allowedCwds: [tmpDir], permissionPolicy: 'ask' });
-
-    let llmStep = 0;
     const mockAdapter: LlmAdapter = {
       format: 'openai-compatible',
       displayName: 'F07 Mock LLM',
       async *stream(_req: LlmStreamRequest): AsyncIterable<LlmStreamChunk> {
-        llmStep += 1;
-        if (llmStep === 1) {
-          yield {
-            type: 'tool-call',
-            toolCall: {
-              id: 'tc_f07_write',
-              name: 'write_file',
-              arguments: JSON.stringify({ path: 'forwarded.txt', content: 'f07-approved-content' }),
-            },
-          };
-          yield { type: 'finish', reason: 'tool_calls' };
-        } else {
-          yield { type: 'text-delta', text: 'f07-subagent-completed' };
-          yield { type: 'finish', reason: 'stop' };
-        }
+        yield { type: 'text-delta', text: 'unreachable' };
+        yield { type: 'finish', reason: 'stop' };
       },
     };
     const disposeAdapter = kernel.llm.registerAdapter(mockAdapter, kernel.ctx);
@@ -2654,40 +2537,7 @@ test('R3 F-07: spawn_subagent(readonly=false, wait=true) forwards pendingPermiss
       enabled: true,
     });
 
-    // Case 1: WITH parent execCtx.requestPermission callback -> child pendingPermission forwarded and unblocks cleanly!
-    const forwardedReqs: Array<{ toolCallId: string; title: string; kind: string }> = [];
-    const withBridge = await kernel.tools.execute({
-      providerId: 'f07-direct',
-      sessionId: 'parent-sess-1',
-      cwd: tmpDir,
-      allowedCwds: [tmpDir],
-      toolCallId: 'tc_spawn_1',
-      toolName: 'spawn_subagent',
-      args: {
-        providerId: 'f07-direct',
-        role: 'Writer',
-        task: 'write forwarded.txt',
-        readonly: false,
-        wait: true,
-        timeoutMs: 10_000,
-      },
-      signal: new AbortController().signal,
-      meta: {},
-      requestPermission: async (req) => {
-        forwardedReqs.push({ toolCallId: req.toolCallId, title: req.title, kind: req.kind });
-        return { outcome: 'allow', optionId: 'allow_once' };
-      },
-    });
-    assert.equal(withBridge.ok, true, `Expected spawn_subagent with bridge to succeed, got: ${withBridge.error}`);
-    assert.equal(forwardedReqs.length, 1);
-    assert.ok(forwardedReqs[0].title.includes('[子代理 Writer]'));
-    assert.ok(forwardedReqs[0].title.includes('write_file'));
-    const parsedOut = JSON.parse(withBridge.output);
-    assert.equal(parsedOut.status, 'completed');
-    assert.equal(parsedOut.output, 'f07-subagent-completed');
-    assert.equal(fs.readFileSync(path.join(tmpDir, 'forwarded.txt'), 'utf8'), 'f07-approved-content');
-
-    // Case 2: WITHOUT parent execCtx.requestPermission -> fails fast immediately (NOT deadlocking 180s!)
+    // WITHOUT parent execCtx.requestPermission -> fails fast immediately (positive forwarding matrix covered in R4 F-17)
     const t0 = Date.now();
     const withoutBridge = await kernel.tools.execute({
       providerId: 'f07-direct',
@@ -4131,7 +3981,9 @@ rl.on('line', (line) => {
       method: 'session/cancel',
       params: { sessionId: 'sess_f05' },
     });
-    await new Promise((r) => setTimeout(r, 60));
+    const statusAfterCancel = kernel.manager.getPublicProvider('f05-crash-cli')?.status;
+    assert.equal(statusAfterCancel?.running, false, 'session/cancel on dead/stopped slot must leave transport stopped');
+    assert.equal(statusAfterCancel?.pid ?? null, null, 'session/cancel on dead/stopped slot must not allocate a child PID');
     const spawnsAfterCancel = fs.readFileSync(spawnCounterPath, 'utf8').trim().split('\n').filter(Boolean).length;
     assert.equal(spawnsAfterCancel, spawnsBeforeCancel, 'session/cancel on dead/stopped slot must NOT spawn a child');
 
@@ -4903,18 +4755,29 @@ test('R7 F-08 & F-09: remove(runId) immediately closes targeted HTTP SSE + clear
     kernel.manager.updateSettings({ allowedCwds: [ws], permissionPolicy: 'ask' });
 
     // === F-08: remove(runId) on running subagent immediately closes targeted /api/subagents/events?runId=<id> ===
+    let markAdapterExited!: () => void;
+    const adapterExited = new Promise<void>((resolve) => {
+      markAdapterExited = resolve;
+    });
     const hangAdapter: LlmAdapter = {
       format: 'openai-compatible',
       displayName: 'F08 Hang Mock LLM',
       async *stream(req: LlmStreamRequest): AsyncGenerator<LlmStreamChunk> {
-        markLlmStarted();
-        yield { type: 'text-delta', text: 'running...' };
-        await new Promise<void>((resolve) => {
-          if (req.signal?.aborted) return resolve();
-          req.signal?.addEventListener('abort', () => resolve(), { once: true });
-          blockingLlmP.then(resolve);
-        });
-        yield { type: 'finish', reason: 'stop' };
+        try {
+          markLlmStarted();
+          yield { type: 'text-delta', text: 'running...' };
+          await new Promise<void>((resolve) => {
+            if (req.signal?.aborted) return resolve();
+            req.signal?.addEventListener('abort', () => resolve(), { once: true });
+            blockingLlmP.then(resolve);
+          });
+          // Simulate slow async teardown emitting late delta/finish AFTER remove(runId) (R6 F-15)
+          await new Promise((r) => setTimeout(r, 25));
+          yield { type: 'text-delta', text: 'LATE_AFTER_ABORT' };
+          yield { type: 'finish', reason: 'stop' };
+        } finally {
+          markAdapterExited();
+        }
       },
       async listModels() {
         return ['f08-hang-model'];
@@ -4937,31 +4800,22 @@ test('R7 F-08 & F-09: remove(runId) immediately closes targeted HTTP SSE + clear
       enabled: true,
     });
 
-    // Spawn background interactive subagent via spawn_subagent(readonly=false, wait=false) so BOTH
-    // subagent-orchestrator's bridge subscriber AND the targeted HTTP SSE subscriber are attached!
-    const spawnOut = await kernel.tools.execute({
+    // Spawn running subagent directly and attach BOTH a global subscriber (R6 F-15 zero-ghost)
+    // AND a targeted HTTP SSE subscriber (R7 F-08 immediate close on remove)
+    const spawnedF08 = kernel.subagents.spawn({
       providerId: 'f08-direct',
-      sessionId: 'sess-f08-parent',
+      task: 'hold running',
       cwd: ws,
-      allowedCwds: [ws],
-      signal: new AbortController().signal,
-      meta: {},
-      toolCallId: 'tc_f08_spawn',
-      toolName: 'spawn_subagent',
-      args: {
-        role: 'BgWorker',
-        task: 'hold running',
-        providerId: 'f08-direct',
-        readonly: false,
-        wait: false,
-      },
-      requestPermission: async () => ({ outcome: 'reject', optionId: 'reject_once' }),
+      readonly: true,
     });
-    assert.equal(spawnOut.ok, true);
-    const runIdMatch = spawnOut.output.match(/sub_[a-zA-Z0-9_-]+/);
-    assert.ok(runIdMatch, `Expected runId in spawn_subagent output, got: ${spawnOut.output}`);
-    const runId = runIdMatch[0];
+    const runId = spawnedF08.id;
     await llmStartedP;
+
+    let removed = false;
+    const postDeleteGlobalEvents: SubagentRunRecord[] = [];
+    const unsubGlobalF08 = kernel.subagents.subscribe((rec) => {
+      if (removed && rec.id === runId) postDeleteGlobalEvents.push(rec);
+    });
 
     // Connect targeted HTTP SSE stream /api/subagents/events?runId=<id>&format=delta
     const sseRes = await fetch(
@@ -4978,7 +4832,9 @@ test('R7 F-08 & F-09: remove(runId) immediately closes targeted HTTP SSE + clear
     assert.equal(kernel.subagents.hasUpdateSubscribers(), true);
 
     const tRemove = performance.now();
+    removed = true;
     kernel.subagents.remove(runId);
+    assert.equal(kernel.subagents.get(runId), null, 'remove() must delete run immediately');
 
     // Stream must reach clean EOF within < 300ms with ZERO post-delete ghost frames!
     const postRemoveFrames: Array<{ event: string; data: string }> = [];
@@ -5001,10 +4857,19 @@ test('R7 F-08 & F-09: remove(runId) immediately closes targeted HTTP SSE + clear
       `F-08: targeted /api/subagents/events?runId= must close within < 300ms on remove(), took ${closeElapsedMs.toFixed(1)}ms`,
     );
     assert.equal(postRemoveFrames.length, 0, 'F-08: remove(runId) must emit ZERO post-delete ghost SSE frames');
+    // Deterministically await slow post-abort teardown & executeRun finally BEFORE checking zero ghost events (R6 F-15)
+    await adapterExited;
+    const drainDeadline = Date.now() + 2000;
+    while (Date.now() < drainDeadline && kernel.subagents.getActiveCount() > 0) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(kernel.subagents.getActiveCount(), 0);
+    assert.deepEqual(postDeleteGlobalEvents, [], 'R6 F-15: remove(runId) must emit ZERO post-delete global ghost events after executeRun finally');
+    unsubGlobalF08();
     assert.equal(
       kernel.subagents.hasUpdateSubscribers(),
       false,
-      'F-08: remove(runId) must clean up ALL runSubscribers (HTTP SSE + subagent-orchestrator bridge)',
+      'F-08: remove(runId) must clean up ALL targeted HTTP SSE runSubscribers',
     );
 
     // === F-09: external stdio CLI mode downgrade failure & bypassPermissions without safe mode fail closed BEFORE session/prompt ===
@@ -6828,130 +6693,6 @@ rl.on('line', (line) => {
   }
 });
 
-test('R6 F-15: remove(runId) on a running subagent produces ZERO post-delete SSE ghost events from executeRun finally', async () => {
-  const tmpDir = makeTempDir('acp-r6-f15-no-ghost-');
-  const ws = path.join(tmpDir, 'ws');
-  fs.mkdirSync(ws, { recursive: true });
-
-  let resolveAdapterExited!: () => void;
-  const adapterExited = new Promise<void>((resolve) => {
-    resolveAdapterExited = resolve;
-  });
-
-  const slowAbortAdapter: LlmAdapter = {
-    format: 'openai-compatible',
-    displayName: 'F15 Slow Mock',
-    async *stream(req: LlmStreamRequest): AsyncGenerator<LlmStreamChunk> {
-      try {
-        yield { type: 'text-delta', text: 'LIVE_PARTIAL_F15' };
-        await new Promise<void>((resolve) => {
-          if (req.signal.aborted) {
-            resolve();
-            return;
-          }
-          req.signal.addEventListener('abort', () => resolve(), { once: true });
-        });
-        // Simulate asynchronous child/stream teardown AFTER remove(runId) has already returned
-        await new Promise((r) => setTimeout(r, 25));
-        yield { type: 'text-delta', text: 'LATE_AFTER_ABORT' };
-        yield { type: 'finish', reason: 'stop' };
-      } finally {
-        resolveAdapterExited();
-      }
-    },
-  };
-
-  const kernel = await createIsolatedKernel(tmpDir);
-  try {
-    kernel.ctx.llm.registerAdapter(slowAbortAdapter);
-    kernel.manager.updateSettings({ allowedCwds: [ws] });
-    await kernel.manager.createProvider({
-      id: 'f15-slow-mock',
-      kind: 'direct-api',
-      name: 'F15 Slow Mock',
-      apiFormat: 'openai-compatible',
-      baseUrl: 'https://api.example.com/v1',
-      apiKey: 'sk-f15',
-      apiKeyEnv: '',
-      models: ['mock-f15'],
-      defaultModel: 'mock-f15',
-      systemPrompt: 'sys',
-      toolsMode: 'chat-only',
-      defaultCwd: ws,
-      enabled: true,
-      notes: '',
-    });
-
-    let deleted = false;
-    const postDeleteGlobalEvents: SubagentRunRecord[] = [];
-    const postDeleteTargetedEvents: SubagentRunRecord[] = [];
-    let resolveRunning!: () => void;
-    const runningObserved = new Promise<void>((resolve) => {
-      resolveRunning = resolve;
-    });
-
-    let targetRunId = '';
-    const unsubGlobal = kernel.subagents.subscribe((rec) => {
-      if (rec.id !== targetRunId) return;
-      if (deleted) {
-        postDeleteGlobalEvents.push(rec);
-      } else if (rec.status === 'running' && rec.output.includes('LIVE_PARTIAL_F15')) {
-        resolveRunning();
-      }
-    });
-
-    const spawned = kernel.subagents.spawn({
-      providerId: 'f15-slow-mock',
-      task: 'Run until removed',
-      cwd: ws,
-      readonly: true,
-    });
-    targetRunId = spawned.id;
-
-    const unsubTargeted = kernel.subagents.subscribe((rec) => {
-      if (deleted) postDeleteTargetedEvents.push(rec);
-    }, spawned.id);
-
-    try {
-      const cur = kernel.subagents.get(spawned.id);
-      if (cur?.status === 'running' && cur.output.includes('LIVE_PARTIAL_F15')) {
-        resolveRunning();
-      }
-      await runningObserved;
-
-      // Mark deleted BEFORE calling remove() so even synchronous broadcasts during cancel() are caught
-      deleted = true;
-      kernel.subagents.remove(spawned.id);
-      assert.equal(kernel.subagents.get(spawned.id), null, 'remove() must delete run immediately');
-
-      // Deterministically wait for async stream teardown + executeRun finally block to finish!
-      await adapterExited;
-      const drainDeadline = Date.now() + 2000;
-      while (Date.now() < drainDeadline && kernel.subagents.getActiveCount() > 0) {
-        await new Promise((r) => setTimeout(r, 10));
-      }
-      assert.equal(kernel.subagents.getActiveCount(), 0);
-
-      assert.deepEqual(
-        postDeleteGlobalEvents,
-        [],
-        `F-15: remove() on running subagent must emit ZERO post-delete global SSE ghost events, got ${JSON.stringify(postDeleteGlobalEvents)}`,
-      );
-      assert.deepEqual(
-        postDeleteTargetedEvents,
-        [],
-        `F-15: remove() on running subagent must emit ZERO post-delete targeted SSE ghost events, got ${JSON.stringify(postDeleteTargetedEvents)}`,
-      );
-    } finally {
-      unsubTargeted();
-      unsubGlobal();
-    }
-  } finally {
-    await kernel.dispose();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
-});
-
 test('R6 F-17: runStdioCliSubagent captures PromptResponse usage and stopReason (end_turn, cancelled, refusal, max_tokens)', async () => {
   const tmpDir = makeTempDir('acp-r6-f17-prompt-res-');
   const ws = path.join(tmpDir, 'ws');
@@ -7335,6 +7076,14 @@ rl.on('line', (line) => {
       await assert.rejects(
         () => kernel.manager.inspectProviderCapabilities(disabledId, true),
         expectForbidden403(`inspectProviderCapabilities(${disabledId})`),
+      );
+      await assert.rejects(
+        () => kernel.manager.startProvider(disabledId),
+        expectForbidden403(`startProvider(${disabledId})`),
+      );
+      assert.throws(
+        () => kernel.subagents.spawn({ providerId: disabledId, task: 'attempt disabled', cwd: ws, readonly: true }),
+        expectForbidden403(`subagents.spawn(${disabledId})`),
       );
 
       // HTTP routes must also return 403
